@@ -156,20 +156,57 @@ pub(crate) fn report_files(head: String, planned: &[Planned]) -> ToolResult {
     }
 }
 
+fn prose_files(raw: &str) -> Vec<(PathBuf, String, bool)> {
+    read::resolve_targets(raw).into_iter()
+        .filter(|p| ast::detect_language(p).is_none())
+        .filter_map(|p| {
+            let markdown = crate::prose::is_prose(&p)?;
+            let src = std::fs::read_to_string(&p).ok()?;
+            Some((p, src, markdown))
+        })
+        .collect()
+}
+
+fn rename_prose_many(raw: &str, symbol: &str, new_name: &str, code_err: String) -> Result<ToolResult, String> {
+    let files = prose_files(raw);
+    if files.is_empty() {
+        return Err(code_err);
+    }
+    let mut planned = Vec::new();
+    let mut total = 0;
+    for (path, src, markdown) in &files {
+        let Ok((mut changes, _)) = rename::plan_prose(src, *markdown, symbol, new_name) else { continue };
+        let count = changes.len();
+        total += count;
+        let (updated, ranges) = apply(src, &mut changes)?;
+        planned.push(Planned { path: path.clone(), original: src.clone(), updated, ranges, count });
+    }
+    if planned.is_empty() {
+        return Err(format!("{code_err}; and '{symbol}' does not occur in any of {} prose file(s)", files.len()));
+    }
+    write_files(&planned)?;
+    Ok(report_files(
+        format!("Renamed '{symbol}' to '{new_name}' in prose ({total} change(s) across {} files)", planned.len()),
+        &planned,
+    ))
+}
+
 fn rename_many(args: &Args) -> ToolResult {
     let (Some(symbol), Some(new_name)) = (args.symbol.as_deref(), args.new_name.as_deref()) else {
         return ToolResult::error("rename needs --symbol and --new-name");
     };
-    let result = code_files(&args.file_path)
-        .and_then(|files| {
-            let planned = rename::plan_project(&files, symbol, new_name)?;
-            let label = rename::project_label(symbol, new_name, &planned);
-            Ok((plan_files(&files, planned)?, label))
-        })
-        .and_then(|(planned, label)| {
-            write_files(&planned)?;
-            Ok(report_files(format!("Renamed {label}"), &planned))
-        });
+    let code = code_files(&args.file_path).and_then(|files| {
+        let planned = rename::plan_project(&files, symbol, new_name)?;
+        let label = rename::project_label(symbol, new_name, &planned);
+        Ok((plan_files(&files, planned)?, label))
+    });
+    let result = match code {
+        Ok((planned, label)) => write_files(&planned).map(|_| report_files(format!("Renamed {label}"), &planned)),
+        Err(e) if e.contains("is not defined") || e.contains("no code files") || e.starts_with("No file") => {
+            rename_prose_many(&args.file_path, symbol, new_name, e)
+        }
+        Err(e) => Err(e),
+    };
     result.unwrap_or_else(ToolResult::error)
 }
 
@@ -257,9 +294,10 @@ fn plan(original: &str, path: &Path, lang: Option<LangSpec>, op: Op, args: &Args
         Op::Rename => {
             let sym = args.symbol.as_deref().ok_or("rename needs --symbol (the name to rename)")?;
             let new_name = args.new_name.as_deref().ok_or("rename needs --new-name")?;
-            let (changes, label) = match lang {
-                Some(l) => rename::plan_code(original, l, sym, new_name)?,
-                None => rename::plan_text(original, sym, new_name)?,
+            let (changes, label) = match (lang, crate::prose::is_prose(path)) {
+                (Some(l), _) => rename::plan_code(original, l, sym, new_name)?,
+                (None, Some(markdown)) => rename::plan_prose(original, markdown, sym, new_name)?,
+                (None, None) => rename::plan_text(original, sym, new_name)?,
             };
             (changes, label, false)
         }
@@ -704,6 +742,32 @@ mod tests {
         let src = "pub const PRODUCT_NAME: &str = \"x\";\n\nunsafe extern \"C\" {\n    #[link_name = \"getuid\"]\n    safe fn getuid() -> u32;\n}\n";
         let out = ok("rs", src, json!({"operation": "delete", "symbol": "PRODUCT_NAME"})).await;
         assert!(!out.contains("PRODUCT_NAME"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn prose_rename_follows_forms_and_scope() {
+        let src = "# Groves\n\nA grove keeps a stamp.\n\n## Old\n\nThe groves' keeper.\n";
+        let (res, out) = edit("md", src, json!({"operation": "rename", "symbol": "grove", "new_name": "orchard"})).await;
+        assert!(!res.is_error, "{}", res.output);
+        assert_eq!(out, "# Orchards\n\nAn orchard keeps a stamp.\n\n## Old\n\nThe orchards' keeper.\n");
+        assert!(res.output.contains("(3 occurrence(s): Groves ×1, grove ×1, groves' ×1)"), "{}", res.output);
+        let scoped = ok("md", src, json!({"operation": "rename", "symbol": "Old.grove", "new_name": "orchard"})).await;
+        assert_eq!(scoped, "# Groves\n\nA grove keeps a stamp.\n\n## Old\n\nThe orchards' keeper.\n");
+    }
+
+    #[tokio::test]
+    async fn rename_across_docs_when_no_code_defines_it() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.md"), "Each grove is small.\n").unwrap();
+        fs::write(dir.path().join("b.txt"), "Groves grow.\n").unwrap();
+        fs::write(dir.path().join("c.rs"), "fn grove() {}\n").unwrap();
+        let res = run(json!({"file_path": dir.path().join("*.md").display().to_string(), "operation": "rename", "symbol": "grove", "new_name": "orchard"})).await;
+        assert!(!res.is_error, "{}", res.output);
+        assert_eq!(fs::read_to_string(dir.path().join("a.md")).unwrap(), "Each orchard is small.\n");
+        let res = run(json!({"file_path": dir.path().display().to_string(), "operation": "rename", "symbol": "grove", "new_name": "orchard"})).await;
+        assert!(!res.is_error, "{}", res.output);
+        assert_eq!(fs::read_to_string(dir.path().join("c.rs")).unwrap(), "fn orchard() {}\n");
+        assert_eq!(fs::read_to_string(dir.path().join("b.txt")).unwrap(), "Groves grow.\n");
     }
 
     #[tokio::test]

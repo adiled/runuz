@@ -3,6 +3,7 @@ use std::path::Path;
 use regex::Regex;
 
 use crate::ast::split_pin;
+use crate::prose;
 use crate::layout::{alone_before, indent_at, line_end, line_is_blank, line_start, next_line, prev_line_is_blank, shape, shape_inline, LineIndex};
 use crate::tools::edit::{Change, Op};
 use crate::tools::slots::{self, Entry, Format, Style};
@@ -57,21 +58,36 @@ impl TextScope {
 pub(crate) enum Unit {
     Inline(usize, usize),
     Lines(usize, usize),
+    Block(usize, usize),
     Entry(Format, Entry),
+    Item { span: (usize, usize), marker: String },
+    Sentence { span: (usize, usize), block: (usize, usize), text_start: usize },
 }
 
 impl Unit {
     pub(crate) fn span(&self) -> (usize, usize) {
         match self {
-            Unit::Inline(s, e) | Unit::Lines(s, e) => (*s, *e),
+            Unit::Inline(s, e) | Unit::Lines(s, e) | Unit::Block(s, e) => (*s, *e),
             Unit::Entry(_, e) => e.value,
+            Unit::Item { span, .. } | Unit::Sentence { span, .. } => *span,
         }
     }
 
     fn anchor(&self) -> usize {
         match self {
-            Unit::Inline(s, _) | Unit::Lines(s, _) => *s,
+            Unit::Inline(s, _) | Unit::Lines(s, _) | Unit::Block(s, _) => *s,
             Unit::Entry(_, e) => e.entry.0,
+            Unit::Item { span, .. } | Unit::Sentence { span, .. } => span.0,
+        }
+    }
+}
+
+impl From<prose::Found> for Unit {
+    fn from(f: prose::Found) -> Self {
+        match f {
+            prose::Found::Lines(s, e) => Unit::Block(s, e),
+            prose::Found::Item { span, marker } => Unit::Item { span, marker },
+            prose::Found::Sentence { span, block, text_start } => Unit::Sentence { span, block, text_start },
         }
     }
 }
@@ -192,8 +208,8 @@ fn pick(source: &str, found: Vec<Unit>, pin: Option<usize>, scope: TextScope, te
             let at = u.anchor();
             match u {
                 Unit::Entry(_, e) => format!("#{} L{} {}", i + 1, lines.row(at), e.label),
-                Unit::Inline(..) => format!("#{} L{}:{}", i + 1, lines.row(at), lines.col(at)),
-                Unit::Lines(..) => format!("#{} L{}", i + 1, lines.row(at)),
+                Unit::Inline(..) | Unit::Sentence { .. } => format!("#{} L{}:{}", i + 1, lines.row(at), lines.col(at)),
+                Unit::Lines(..) | Unit::Block(..) | Unit::Item { .. } => format!("#{} L{}", i + 1, lines.row(at)),
             }
         }).collect::<Vec<_>>().join(", ")
     };
@@ -225,6 +241,10 @@ pub(crate) fn resolve(source: &str, path: &Path, scope: TextScope, text: &str) -
 }
 
 pub(crate) fn resolve_name(source: &str, path: &Path, name: &str) -> Result<Unit, String> {
+    if let Some(markdown) = prose::is_prose(path)
+        && let Some(found) = prose::resolve(source, markdown, name)? {
+            return Ok(found.into());
+        }
     resolve(source, path, TextScope::Token, name)
 }
 
@@ -239,7 +259,79 @@ pub(crate) fn plan(source: &str, op: Op, unit: &Unit, new: Option<&str>, signifi
             Op::Rename => return Err("rename takes a name, not a shape rung".into()),
         }]),
         Unit::Lines(s, e) => lines_plan(source, op, (*s, *e), new, significant, false),
+        Unit::Block(s, e) => lines_plan(source, op, (*s, *e), new, significant, true),
         Unit::Entry(format, entry) => entry_plan(source, op, *format, entry, new, significant),
+        Unit::Item { span, marker } => item_plan(source, op, *span, marker, new),
+        Unit::Sentence { span, block, text_start } => sentence_plan(source, op, *span, *block, *text_start, new),
+    }
+}
+
+fn sentence_plan(
+    source: &str, op: Op, (s, e): (usize, usize), block: (usize, usize), text_start: usize, new: Option<&str>,
+) -> Result<Vec<Change>, String> {
+    let text = |what: &str| -> Result<String, String> {
+        Ok(new.ok_or_else(|| format!("{what} needs --new-source"))?.trim().to_string())
+    };
+    match op {
+        Op::Replace if new.is_some_and(|n| !n.trim().is_empty()) => Ok(vec![Change::new(s, e, text("replace")?)]),
+        Op::Replace | Op::Delete => {
+            let content_end = source[..block.1].trim_end().len().max(e);
+            let rest = &source[e..content_end];
+            if !rest.trim().is_empty() {
+                let gap = rest.len() - rest.trim_start().len();
+                return Ok(vec![Change::cut((s, e + gap))]);
+            }
+            let before = &source[text_start.min(s)..s];
+            if before.trim().is_empty() {
+                return lines_plan(source, Op::Delete, block, None, false, false);
+            }
+            let gap = before.len() - before.trim_end().len();
+            Ok(vec![Change::cut((s - gap, e))])
+        }
+        Op::InsertBefore => Ok(vec![Change::new(s, s, format!("{} ", text("insert_before")?))]),
+        Op::InsertAfter => Ok(vec![Change::new(e, e, format!(" {}", text("insert_after")?))]),
+        Op::Rename => Err("rename takes a word, not a sentence".into()),
+    }
+}
+
+fn next_marker(marker: &str) -> String {
+    let lead = &marker[..marker.len() - marker.trim_start().len()];
+    let body = marker.trim();
+    let tail = &marker[lead.len() + body.len()..];
+    match body.trim_end_matches(['.', ')']).parse::<u64>() {
+        Ok(n) => format!("{lead}{}{}{tail}", n + 1, &body[body.len() - 1..]),
+        Err(_) => marker.to_string(),
+    }
+}
+
+fn as_item(text: &str, marker: &str) -> String {
+    let body = shape(text, "", false);
+    let pad = " ".repeat(marker.len());
+    let has_marker = body.trim_start().starts_with(['-', '*', '+'])
+        || body.trim_start().split_once(['.', ')']).is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    if has_marker {
+        return body;
+    }
+    body.lines().enumerate()
+        .map(|(i, l)| if i == 0 { format!("{marker}{l}") } else if l.is_empty() { String::new() } else { format!("{pad}{l}") })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn item_plan(source: &str, op: Op, (s, e): (usize, usize), marker: &str, new: Option<&str>) -> Result<Vec<Change>, String> {
+    let need = |what: &str| new.ok_or_else(|| format!("{what} needs --new-source"));
+    let ends_nl = e > s && source.as_bytes()[e - 1] == b'\n';
+    match op {
+        Op::Replace if new.is_some_and(|n| !n.trim().is_empty()) => {
+            Ok(vec![Change::new(s, e, with_newline(as_item(need("replace")?, marker), ends_nl))])
+        }
+        Op::Replace | Op::Delete => lines_plan(source, Op::Delete, (s, e), None, false, false),
+        Op::InsertBefore => Ok(vec![Change::new(s, s, format!("{}\n", as_item(need("insert_before")?, marker)))]),
+        Op::InsertAfter => {
+            let lead = if ends_nl || e < source.len() { "" } else { "\n" };
+            Ok(vec![Change::new(e, e, format!("{lead}{}\n", as_item(need("insert_after")?, &next_marker(marker))))])
+        }
+        Op::Rename => Err("rename takes a word, not a list item".into()),
     }
 }
 
@@ -519,6 +611,26 @@ mod tests {
             run(s, "yaml", Op::Replace, "slot server", Some("port: 1\nhost: y")).unwrap(),
             "db:\n  port: 5432\nserver:\n  port: 1\n  host: y\n"
         );
+    }
+
+    #[test]
+    fn prose_sentences_edit_with_their_spacing() {
+        let s = "# T\n\n## Setup\n\nRun make. Then test it. Ship.\n\n- one\n- two\n";
+        assert_eq!(run(s, "md", Op::Replace, "Setup.sentence#2", Some("Then lint it.")).unwrap(), "# T\n\n## Setup\n\nRun make. Then lint it. Ship.\n\n- one\n- two\n");
+        assert_eq!(run(s, "md", Op::Delete, "Setup.sentence#2", None).unwrap(), "# T\n\n## Setup\n\nRun make. Ship.\n\n- one\n- two\n");
+        assert_eq!(run(s, "md", Op::Delete, "Setup.sentence#3", None).unwrap(), "# T\n\n## Setup\n\nRun make. Then test it.\n\n- one\n- two\n");
+        assert_eq!(run(s, "md", Op::InsertAfter, "Setup.sentence", Some("It is fast.")).unwrap(), "# T\n\n## Setup\n\nRun make. It is fast. Then test it. Ship.\n\n- one\n- two\n");
+        assert_eq!(run(s, "md", Op::Delete, "Setup.paragraph", None).unwrap(), "# T\n\n## Setup\n\n- one\n- two\n");
+    }
+
+    #[test]
+    fn prose_items_and_headings() {
+        let s = "## Steps\n\n1. Fetch.\n2. Build.\n";
+        assert_eq!(run(s, "md", Op::InsertAfter, "Steps.item#1", Some("Verify.")).unwrap(), "## Steps\n\n1. Fetch.\n2. Verify.\n2. Build.\n");
+        assert_eq!(run(s, "md", Op::Replace, "Steps.item#2", Some("Compile.")).unwrap(), "## Steps\n\n1. Fetch.\n2. Compile.\n");
+        assert_eq!(run(s, "md", Op::Delete, "Steps.item#1", None).unwrap(), "## Steps\n\n2. Build.\n");
+        assert_eq!(run(s, "md", Op::Replace, "Steps.heading", Some("## How")).unwrap(), "## How\n\n1. Fetch.\n2. Build.\n");
+        assert_eq!(run("Plain text. More.\n\nNext para.\n", "txt", Op::InsertAfter, "paragraph#1", Some("Middle.")).unwrap(), "Plain text. More.\n\nMiddle.\n\nNext para.\n");
     }
 
     #[test]

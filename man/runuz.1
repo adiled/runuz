@@ -139,7 +139,11 @@ STRUCTURE\-ONLY symbol outline: kind, name, and line range per symbol
 .I \-> name, name
 suffix.
 .TP
-.B config / document
+.B prose
+Section outline with each section's paragraphs, items, code blocks,
+tables and sentences counted (markdown and plain text).
+.TP
+.B config
 Slot outline: JSON, TOML, YAML and env keys and markdown headings, nested
 by path, each with its line range.  These are the paths
 .B slot
@@ -499,6 +503,47 @@ for more conditions.
 .B \-\-symbol
 keeps only matches inside that unit, an address no other structural
 search tool can take.
+.SH PROSE
+Markdown and plain text are a language like any other.  A file parses
+into sections (its headings), paragraphs, list items, code blocks,
+tables and sentences, and they take the named grammar:
+.sp
+.nf
+Setup                    the whole section, heading included
+Setup.heading            its heading line
+Setup.sentence#2         the second sentence under it
+Install.Linux.item#3     a nested section's third list item
+paragraph#4              the fourth paragraph in the file
+.fi
+.PP
+A heading path is matched exactly, then without regard to case.  A
+unit with no
+.I #N
+is the first.  Sentences end at
+.BR . ,
+.B !
+or
+.B ?
+before a capital, past closing quotes and brackets, but not after
+titles and abbreviations (Dr., e.g.), single initials, decimals,
+inline code or a link.  Line breaks inside a paragraph do not end one.
+.PP
+Replacing or deleting a sentence keeps the spacing around it, and
+deleting the last sentence of a paragraph deletes the paragraph.  An
+inserted list item takes the list's marker, the next number for an
+ordered list.  Paragraphs and sections are kept apart by a blank line.
+A name that is no heading falls back to a word in the text.
+.PP
+.B rename
+on prose renames every form of the word: plural, possessive, past,
+participle and
+.I \-ing
+form, irregular ones included.  Case is kept (grove, Grove, GROVE), a
+or an before it is corrected, a multi\-word term inflects its last
+word, and code, inline code, links and URLs are left alone.
+.I Setup.grove
+renames inside one section.  Given a directory or glob, rename works
+on the prose files when the name is no code definition there.
 .SH NEW SOURCE
 .B \-\-new\-source \-
 reads the text from stdin, so it needs no shell quoting.
@@ -520,12 +565,13 @@ for one line of context on each side.  With
 the metadata carries the edited line ranges.
 .SH LANGUAGES
 Rust, Python, Go, JavaScript, TypeScript, TSX, C, C++, Java, Ruby, Zig,
-Bash, HTML and XML are parsed as code, chosen by extension.  A file
+Bash, HTML and XML are parsed as code, chosen by extension.  English in
+markdown and plain text is parsed as prose (see PROSE).  A file
 without one is chosen by its
 .B #!
-line (sh, bash, dash, ksh, python, ruby, node).  JSON, TOML, YAML, env
-and markdown are read through their own structure; any other text is
-addressed by token, line or paragraph.
+line (sh, bash, dash, ksh, python, ruby, node).  JSON, TOML, YAML and env
+are read through their own structure; any other text is addressed by
+token, line or paragraph.
 .SH PATH RESOLUTION
 For
 .BR read ,

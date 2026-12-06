@@ -41,6 +41,7 @@ To learn more, see `man runuz`.
 - [x] HTML (`html`, `htm`, `xhtml`)
 - [x] XML (`xml`, `svg`, `xsl`)
 - [x] Structured files (`json`, `yaml`, `toml`, `env`)
+- [x] English prose (`md`, `txt`): sections, paragraphs, list items, sentences; renames follow word forms
 - [x] All text files
 
 ## License

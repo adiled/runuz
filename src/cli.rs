@@ -295,6 +295,13 @@ and rewrite; a single file for the other edits.
   'statement <s>'   the line containing <s>
   'block <s>'       the blank-line paragraph containing <s>
 
+Prose (md, txt) is a language too: headings are its names and
+paragraph, sentence, item, code, table and heading its units, so
+'Setup.sentence#2', 'Install.Linux.item#3' and 'Setup.heading' work
+like code paths. rename on prose follows word forms (grove, groves,
+grove's, Grove), keeps case and articles, and skips code and links;
+'Setup.grove' renames inside one section.
+
 --match is a code pattern in the file's language: $A matches one node,
 $$$ARGS any run of siblings, $_ one node unbound; a name used twice
 must match the same text. --new-source on rewrite is a template using

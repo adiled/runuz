@@ -6,6 +6,7 @@ use tree_sitter::Node;
 
 use crate::ast::{self, split_pin, LangSpec, Symbol};
 use crate::tools::edit::Change;
+use crate::prose;
 use crate::tools::text;
 
 const IDENT_KINDS: &[&str] = &[
@@ -643,6 +644,21 @@ pub(crate) fn plan_project(
 pub(crate) fn project_label(leaf_address: &str, new_name: &str, planned: &[(usize, Vec<Change>)]) -> String {
     let count = planned.iter().map(|(_, c)| c.len()).sum();
     label(split_pin(leaf_address.rsplit('.').next().unwrap_or(leaf_address)).0, new_name, count, planned.len())
+}
+
+pub(crate) fn plan_prose(source: &str, markdown: bool, address: &str, new_name: &str) -> Result<(Vec<Change>, String), String> {
+    let (scope, term) = match address.rsplit_once('.') {
+        Some((prefix, term)) => match prose::resolve(source, markdown, prefix) {
+            Ok(Some(found)) => (Some(found.span()), term),
+            _ => (None, address),
+        },
+        None => (None, address),
+    };
+    let renamed = prose::rename(source, markdown, scope, term, new_name)?;
+    let count: usize = renamed.tally.iter().map(|(_, n)| n).sum();
+    let forms: Vec<String> = renamed.tally.iter().map(|(w, n)| format!("{w} ×{n}")).collect();
+    let changes = renamed.spans.into_iter().map(|(s, e, t)| Change::new(s, e, t)).collect();
+    Ok((changes, format!("'{term}' to '{new_name}' ({count} occurrence(s): {})", forms.join(", "))))
 }
 
 pub(crate) fn plan_text(source: &str, name: &str, new_name: &str) -> Result<(Vec<Change>, String), String> {

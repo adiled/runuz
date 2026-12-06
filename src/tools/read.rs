@@ -371,6 +371,9 @@ fn study_single(path: &Path) -> ToolResult {
         out.push_str("outline:\n");
         out.push_str(&ast::outline::format_symbols_with_callees(syms, Some(&callees)));
         out.push('\n');
+    } else if let Some(markdown) = crate::prose::is_prose(path) {
+        out.push_str(&crate::prose::outline(&content, markdown));
+        out.push('\n');
     } else if let Some(format) = slots::format_of(path)
         && let Ok(entries) = slots::entries(&content, format) {
             out.push_str(&format!("[{} - {} slot(s)]\n\n", format.name(), entries.len()));
