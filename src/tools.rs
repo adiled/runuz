@@ -1,6 +1,9 @@
 pub(crate) mod code;
-pub(crate) mod text;
+pub(crate) mod edit;
 pub(crate) mod read;
+pub(crate) mod rename;
+pub(crate) mod slots;
+pub(crate) mod text;
 pub mod surface;
 
 pub use code::run as code;

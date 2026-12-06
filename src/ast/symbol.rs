@@ -1,4 +1,4 @@
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Symbol {
     pub name: String,
     pub kind: SymbolKind,
@@ -6,9 +6,11 @@ pub(crate) struct Symbol {
     pub end_byte: usize,
     pub start_row: usize,
     pub end_row: usize,
+    pub node_start: usize,
+    pub node_end: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum SymbolKind {
     Function,
     Method,
@@ -22,6 +24,7 @@ pub(crate) enum SymbolKind {
     Imports,
     Field,
     Element,
+    #[default]
     Other,
 }
 
@@ -31,6 +34,7 @@ impl SymbolKind {
             "fn" | "function" => SymbolKind::Function,
             "method" => SymbolKind::Method,
             "class" | "struct" | "trait" | "interface" => SymbolKind::Class,
+            "variant" => SymbolKind::Field,
             "impl" => SymbolKind::Impl,
             "const" => SymbolKind::Const,
             "var" | "let" => SymbolKind::Var,
@@ -60,5 +64,19 @@ impl SymbolKind {
             SymbolKind::Element  => "element",
             SymbolKind::Other    => "?",
         }
+    }
+}
+
+impl SymbolKind {
+    pub(crate) fn is_container(self) -> bool {
+        matches!(self, SymbolKind::Class | SymbolKind::Impl | SymbolKind::Enum)
+    }
+
+    pub(crate) fn is_definition(self) -> bool {
+        matches!(
+            self,
+            SymbolKind::Function | SymbolKind::Method | SymbolKind::Class | SymbolKind::Impl
+                | SymbolKind::Enum | SymbolKind::Module | SymbolKind::Type | SymbolKind::Element
+        )
     }
 }

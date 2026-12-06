@@ -67,7 +67,7 @@ impl Args {
         let mut json = false;
         let mut sub: Option<String> = None;
 
-        while let Some(a) = it.next() {
+        for a in it.by_ref() {
             match a.as_str() {
                 "--json" => json = true,
                 "--version" | "-V" => { version(); std::process::exit(0); }
@@ -99,6 +99,15 @@ impl Args {
             }
         }
 
+        for (key, val) in pairs.iter_mut() {
+            if key == "new-source" && val == "-" {
+                let mut buf = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
+                    .map_err(|e| anyhow::anyhow!("--new-source -: reading stdin failed: {e}"))?;
+                *val = buf;
+            }
+        }
+
         let cmd = match sub.as_str() {
             "read" => Command::Read(read_args(&pairs)?),
             "create" => Command::Create(create_args(&pairs)?),
@@ -120,8 +129,18 @@ fn req<'a>(pairs: &'a [(String, String)], key: &str) -> Result<&'a str> {
         .ok_or_else(|| anyhow::anyhow!("missing required --{key}"))
 }
 
-fn opt<'a>(pairs: &'a [(String, String)], key: &str) -> Option<String> {
+fn opt(pairs: &[(String, String)], key: &str) -> Option<String> {
     pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+}
+
+fn allow(pairs: &[(String, String)], sub: &str, allowed: &[&str]) -> Result<()> {
+    for (k, _) in pairs {
+        if !allowed.contains(&k.as_str()) {
+            let list: Vec<String> = allowed.iter().map(|a| format!("--{a}")).collect();
+            bail!("unknown flag --{k} for {sub}. Allowed: {}", list.join(", "));
+        }
+    }
+    Ok(())
 }
 
 fn addr_flags(pairs: &[(String, String)]) -> Result<(Option<String>, Option<String>)> {
@@ -134,6 +153,11 @@ fn addr_flags(pairs: &[(String, String)]) -> Result<(Option<String>, Option<Stri
 }
 
 fn read_args(pairs: &[(String, String)]) -> Result<ReadArgs> {
+    allow(pairs, "read", &["file-path", "symbol", "query", "pattern"])?;
+    let modifiers = ["symbol", "query", "pattern"].iter().filter(|m| opt(pairs, m).is_some()).count();
+    if modifiers > 1 {
+        bail!("read takes at most one of --symbol, --query, --pattern");
+    }
     Ok(ReadArgs {
         file_path: req(pairs, "file-path")?.to_string(),
         symbol: opt(pairs, "symbol"),
@@ -143,6 +167,7 @@ fn read_args(pairs: &[(String, String)]) -> Result<ReadArgs> {
 }
 
 fn create_args(pairs: &[(String, String)]) -> Result<CreateArgs> {
+    allow(pairs, "create", &["file-path", "new-source"])?;
     Ok(CreateArgs {
         file_path: req(pairs, "file-path")?.to_string(),
         new_source: opt(pairs, "new-source"),
@@ -150,12 +175,7 @@ fn create_args(pairs: &[(String, String)]) -> Result<CreateArgs> {
 }
 
 fn replace_args(pairs: &[(String, String)]) -> Result<ReplaceArgs> {
-    let allowed = ["file-path", "symbol", "symbols", "new-source"];
-    for (k, _) in pairs {
-        if !allowed.contains(&k.as_str()) {
-            bail!("unknown flag --{k} for replace. Allowed: --file-path, --symbol, --symbols, --new-source");
-        }
-    }
+    allow(pairs, "replace", &["file-path", "symbol", "symbols", "new-source"])?;
     let (symbol, symbols) = addr_flags(pairs)?;
     Ok(ReplaceArgs {
         file_path: req(pairs, "file-path")?.to_string(),
@@ -166,11 +186,7 @@ fn replace_args(pairs: &[(String, String)]) -> Result<ReplaceArgs> {
 }
 
 fn insert_args(pairs: &[(String, String)], anchor: &str) -> Result<InsertArgs> {
-    for (k, _) in pairs {
-        if !["file-path", "symbol", "new-source"].contains(&k.as_str()) {
-            bail!("unknown flag --{k} for insert_{anchor}. Allowed: --file-path, --symbol, --new-source");
-        }
-    }
+    allow(pairs, &format!("insert_{anchor}"), &["file-path", "symbol", "new-source"])?;
     let symbol = opt(pairs, "symbol");
     if symbol.is_none() {
         bail!("insert_{anchor} needs an anchor: --symbol NAME or --symbol 'rung <text>'");
@@ -184,11 +200,7 @@ fn insert_args(pairs: &[(String, String)], anchor: &str) -> Result<InsertArgs> {
 }
 
 fn delete_args(pairs: &[(String, String)]) -> Result<DeleteArgs> {
-    for (k, _) in pairs {
-        if !["file-path", "symbol", "symbols"].contains(&k.as_str()) {
-            bail!("unknown flag --{k} for delete. Allowed: --file-path, --symbol, --symbols");
-        }
-    }
+    allow(pairs, "delete", &["file-path", "symbol", "symbols"])?;
     let (symbol, symbols) = addr_flags(pairs)?;
     if symbol.is_none() && symbols.is_none() {
         bail!("delete needs a target: --symbol S or --symbols A,B");
@@ -201,6 +213,7 @@ fn delete_args(pairs: &[(String, String)]) -> Result<DeleteArgs> {
 }
 
 fn rename_args(pairs: &[(String, String)]) -> Result<RenameArgs> {
+    allow(pairs, "rename", &["file-path", "symbol", "new-name"])?;
     Ok(RenameArgs {
         file_path: req(pairs, "file-path")?.to_string(),
         symbol: opt(pairs, "symbol"),
@@ -212,30 +225,35 @@ fn help() {
     println!(r#"runuz - the standalone filesystem CLI
 
 USAGE:
-  runuz read --file-path <path> [--symbol ADDR] [--query Q] [--pattern RE]
-  runuz create  --file-path <path> [--new-source T]
-  runuz replace --file-path <path> [--symbol ADDR | --symbols A,B] [--new-source T]
-  runuz insert_before --file-path <path> --symbol ADDR [--new-source T]
-  runuz insert_after  --file-path <path> --symbol ADDR [--new-source T]
+  runuz read --file-path <path> [--symbol ADDR | --query Q | --pattern RE]
+  runuz create  --file-path <path> --new-source T
+  runuz replace --file-path <path> [--symbol ADDR | --symbols A,B] --new-source T
+  runuz insert_before --file-path <path> --symbol ADDR --new-source T
+  runuz insert_after  --file-path <path> --symbol ADDR --new-source T
   runuz delete --file-path <path> (--symbol ADDR | --symbols A,B)
   runuz rename --file-path <path> --symbol NAME --new-name Y
   runuz tools [--json]                      (advertised tool surface)
 
 --symbol addresses ANY unit of ANY file, one grammar:
 
-  NAME              the named unit (code): fn/Class.method/imports,
-                    sub-walks 'alpha.body', 'alpha.when.otherwise#2'
-  'token <t>'       the first word-boundary occurrence of <t>
-  'slot <s>'        the named value: JSON key-path, YAML/TOML/env key,
-                    markdown heading; falls back to exact substring
+  NAME              the named unit (code): fn, Type.method, imports,
+                    Foo#2 (second Foo), sub-walks 'alpha.body',
+                    'alpha.when.otherwise#2'
+  'token <t>'       a word-bounded occurrence of <t>
+  'slot <s>'        a format-aware path: JSON/YAML/TOML key path
+                    (package.version), env key, markdown heading;
+                    plain substring on other files
   'statement <s>'   the line containing <s>
   'block <s>'       the blank-line paragraph containing <s>
 
-Code files validate against their grammar; text files validate
-structure (JSON stays JSON). No address on replace = whole file.
-'symbols A,B' = one atomic multi-edit over code symbols.
-Empty --new-source deletes the addressed range. --json anywhere
-for machine-readable output.
+An address that matches several places fails and lists them; pin one
+with #N ('token foo#2'). Named units carry their attached decorators,
+doc comments and export keyword. new-source is re-indented to where it
+lands. Code writes are re-parsed and text writes re-validated (JSON,
+TOML, YAML); a broken result writes nothing. --new-source - reads
+stdin. No address on replace = whole file. --symbols A,B: replace puts
+new-source in place of A and deletes the rest. --json anywhere for
+machine-readable output.
 "#);
     if install_man_page() {
         println!("\nnow you can also read man runuz");
@@ -253,42 +271,23 @@ fn install_man_page() -> bool {
         return false;
     }
     let home = std::env::var("HOME").unwrap_or_default();
-    let cargo_home = std::env::var("CARGO_HOME")
-        .unwrap_or_else(|_| format!("{home}/.cargo"));
-    if home.is_empty() || cargo_home.is_empty() {
+    if home.is_empty() {
         return false;
     }
+    let cargo_home = std::env::var("CARGO_HOME").unwrap_or_else(|_| format!("{home}/.cargo"));
     let mut ok = false;
-    for dir in [
-        format!("{cargo_home}/share/man/man1"),
-        format!("{home}/.local/share/man/man1"),
-    ] {
-        if write_man_page(&dir, true) {
-            ok = true;
-        }
-    }
-    for dir in [
-        "/opt/homebrew/share/man/man1",
-        "/usr/local/share/man/man1",
-    ] {
-        if std::path::Path::new(dir).is_dir() && write_man_page(dir, false) {
-            ok = true;
-        }
+    for dir in [format!("{cargo_home}/share/man/man1"), format!("{home}/.local/share/man/man1")] {
+        ok |= write_man_page(&dir);
     }
     ok
 }
 
-fn write_man_page(dir: &str, create: bool) -> bool {
+fn write_man_page(dir: &str) -> bool {
     let path = std::path::Path::new(dir).join("runuz.1");
-    if let Ok(existing) = std::fs::read(&path) {
-        return existing == MAN_PAGE.as_bytes();
+    if std::fs::read(&path).is_ok_and(|existing| existing == MAN_PAGE.as_bytes()) {
+        return true;
     }
-    let create_dir = if create {
-        std::fs::create_dir_all(dir)
-    } else {
-        Ok(())
-    };
-    create_dir
+    std::fs::create_dir_all(dir)
         .and_then(|_| std::fs::write(&path, MAN_PAGE))
         .is_ok()
 }

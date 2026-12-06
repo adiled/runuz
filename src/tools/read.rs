@@ -63,11 +63,8 @@ pub async fn run(args: Value) -> ToolResult {
                     Err(e) => return ToolResult::error(format!("read failed: {e}")),
                 };
                 let (start, end) = match text_scope::resolve(&original, &p, scope, text) {
-                    Some(r) => r,
-                    None => return ToolResult::error(format!(
-                        "{} '{text}' not found in {}. Read the file first to see its content.",
-                        scope.tag(), p.display()
-                    )),
+                    Ok(unit) => whole(&unit),
+                    Err(e) => return ToolResult::error(e),
                 };
                 return read_range(&p, scope.tag(), text, &original, start, end);
             }
@@ -77,13 +74,11 @@ pub async fn run(args: Value) -> ToolResult {
                     Ok(s) => s,
                     Err(e) => return ToolResult::error(format!("read failed: {e}")),
                 };
-                let idx = match original.find(name) {
-                    Some(i) => i,
-                    None => return ToolResult::error(format!(
-                        "'{name}' not found in {}.", p.display()
-                    )),
+                let (start, end) = match text_scope::resolve_name(&original, &p, name) {
+                    Ok(unit) => whole(&unit),
+                    Err(e) => return ToolResult::error(e),
                 };
-                return read_range(&p, "symbol", name, &original, idx, idx + name.len());
+                return read_range(&p, "symbol", name, &original, start, end);
             }
             _ => {}
         }
@@ -253,7 +248,7 @@ fn expand_glob(pattern: &str) -> Vec<PathBuf> {
     }
 
     walk(&base_dir, 0, &base_dir, &segs, &skip, &mut results);
-    results.sort_by(|a, b| b.1.cmp(&a.1));
+    results.sort_by_key(|r| std::cmp::Reverse(r.1));
     results.into_iter().map(|(p, _)| p).collect()
 }
 
@@ -377,6 +372,13 @@ fn read_by_pattern(targets: &[PathBuf], pattern: &str) -> ToolResult {
     }
 }
 
+fn whole(unit: &text_scope::Unit) -> (usize, usize) {
+    match unit {
+        text_scope::Unit::Entry(_, e) => e.entry,
+        other => other.span(),
+    }
+}
+
 fn read_range(path: &Path, tag: &str, label: &str, original: &str, start: usize, end: usize) -> ToolResult {
     let snippet = text_scope::window(original, start, end, 1);
     let bare = &original[start..end];
@@ -394,14 +396,9 @@ fn read_by_symbol(targets: &[PathBuf], symbol: &str) -> ToolResult {
     for path in targets {
         let lang = match ast::detect_language(path) { Some(l) => l, None => continue };
         let content = match fs::read_to_string(path) { Ok(s) => s, Err(_) => continue };
-        let span = if symbol == "imports" {
-            crate::tools::code::imports_symbol(&content, lang)
-                .ok_or_else(|| "no import block found".to_string())
-        } else {
-            ast::resolve_path(&content, lang, symbol)
-        };
-        match span {
-            Ok((start, end, _start_row, _end_row)) => {
+        match ast::resolve_path(&content, lang, symbol) {
+            Ok(found) => {
+                let (start, end) = (found.start_byte, found.end_byte);
                 matches += 1;
                 out.push_str(&format!("=== {} - '{symbol}' ===\n", path.display()));
                 let mut names: Vec<String> = Vec::new();
@@ -501,8 +498,7 @@ fn safe_line_count(p: &Path) -> usize {
 
 #[cfg(test)]
 mod tests {
-    #[cfg_attr(not(test), allow(unused_imports))]
-    use super::*;
+    
     use super::is_glob;
     use super::seg_to_regex;
 

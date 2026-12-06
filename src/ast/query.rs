@@ -32,6 +32,25 @@ const RUST_QUERY: &str = r#"
 (impl_item
   type: (type_identifier) @impl.name) @impl.def
 
+(impl_item
+  type: (generic_type
+    type: (type_identifier) @impl.name)) @impl.def
+
+(impl_item
+  type: (scoped_type_identifier
+    name: (type_identifier) @impl.name)) @impl.def
+
+(impl_item
+  type: (generic_type
+    type: (scoped_type_identifier
+      name: (type_identifier) @impl.name))) @impl.def
+
+(function_signature_item
+  name: (identifier) @fn.name) @fn.def
+
+(enum_variant
+  name: (identifier) @variant.name) @variant.def
+
 (type_item
   name: (type_identifier) @type.name) @type.def
 
@@ -60,17 +79,20 @@ const GO_QUERY: &str = r#"
 (method_declaration
   name: (field_identifier) @method.name) @method.def
 
-(type_declaration
-  (type_spec
-    name: (type_identifier) @type.name)) @type.def
+(type_spec
+  name: (type_identifier) @type.name) @type.def
 
-(const_declaration
-  (const_spec
-    name: (identifier) @const.name)) @const.def
+(type_alias
+  name: (type_identifier) @type.name) @type.def
 
-(var_declaration
-  (var_spec
-    name: (identifier) @var.name)) @var.def
+(const_spec
+  name: (identifier) @const.name) @const.def
+
+(var_spec
+  name: (identifier) @var.name) @var.def
+
+(field_declaration
+  name: (field_identifier) @field.name) @field.def
 "#;
 
 const JS_QUERY: &str = r#"
@@ -85,11 +107,11 @@ const JS_QUERY: &str = r#"
 
 (lexical_declaration
   (variable_declarator
-    name: (identifier) @const.name)) @const.def
+    name: (identifier) @const.name) @const.def)
 
 (variable_declaration
   (variable_declarator
-    name: (identifier) @var.name)) @var.def
+    name: (identifier) @var.name) @var.def)
 
 (function_expression
   name: (identifier) @fn.name) @fn.def
@@ -103,6 +125,9 @@ const TS_QUERY: &str = r#"
   name: (identifier) @fn.name) @fn.def
 
 (class_declaration
+  name: (type_identifier) @class.name) @class.def
+
+(abstract_class_declaration
   name: (type_identifier) @class.name) @class.def
 
 (interface_declaration
@@ -122,11 +147,11 @@ const TS_QUERY: &str = r#"
 
 (lexical_declaration
   (variable_declarator
-    name: (identifier) @const.name)) @const.def
+    name: (identifier) @const.name) @const.def)
 
 (variable_declaration
   (variable_declarator
-    name: (identifier) @var.name)) @var.def
+    name: (identifier) @var.name) @var.def)
 
 (function_expression
   name: (identifier) @fn.name) @fn.def

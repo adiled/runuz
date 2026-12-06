@@ -96,13 +96,11 @@ pub(crate) fn call_sites(source: &str, lang: LangSpec) -> Vec<(usize, String)> {
     let mut out: Vec<(usize, String)> = Vec::new();
     while let Some(m) = matches.next() {
         for cap in m.captures {
-            if capture_names[cap.index as usize] == "call.name" {
-                if let Ok(text) = cap.node.utf8_text(source.as_bytes()) {
-                    if !NOISE.contains(&text) {
+            if capture_names[cap.index as usize] == "call.name"
+                && let Ok(text) = cap.node.utf8_text(source.as_bytes())
+                    && !NOISE.contains(&text) {
                         out.push((cap.node.start_byte(), text.to_string()));
                     }
-                }
-            }
         }
     }
     out
@@ -130,11 +128,10 @@ pub(crate) fn callees_per_symbol(
                 };
             }
         }
-        if let Some(i) = best {
-            if !out[i].contains(name) {
+        if let Some(i) = best
+            && !out[i].contains(name) {
                 out[i].push(name.clone());
             }
-        }
     }
     out
 }

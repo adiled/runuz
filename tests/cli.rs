@@ -171,10 +171,7 @@ fn replace_multi_symbols() {
     let (ok, stdout, _) = runuz(&["replace", "--file-path", f.path().to_str().unwrap(), "--symbols", "alpha,beta", "--new-source", "fn combined() -> u32 { 99 }"]);
     assert!(ok, "multi replace should succeed: {stdout}");
     let content = std::fs::read_to_string(f.path()).unwrap();
-    assert!(content.contains("combined"), "should have combined: {content}");
-    assert!(!content.contains("fn alpha"), "alpha gone: {content}");
-    assert!(!content.contains("fn beta"), "beta gone: {content}");
-    assert!(content.contains("fn gamma"), "gamma kept: {content}");
+    assert_eq!(content, "fn combined() -> u32 { 99 }\nfn gamma() -> u32 { 3 }\n");
 }
 
 #[test]
@@ -501,14 +498,14 @@ fn empty_file_read() {
 #[test]
 fn whitespace_only_file() {
     let f = tmp_file("   \n\n   \n", "txt");
-    let (ok, stdout, _) = runuz(&["read", "--file-path", f.path().to_str().unwrap()]);
+    let (ok, _stdout, _) = runuz(&["read", "--file-path", f.path().to_str().unwrap()]);
     assert!(ok, "read whitespace file should succeed");
 }
 
 #[test]
 fn file_with_bom() {
     let f = tmp_file("\u{feff}fn alpha() {}\n", "rs");
-    let (ok, stdout, _) = runuz(&["read", "--file-path", f.path().to_str().unwrap()]);
+    let (ok, _stdout, _) = runuz(&["read", "--file-path", f.path().to_str().unwrap()]);
     assert!(ok, "read BOM file should succeed");
 }
 
@@ -707,4 +704,104 @@ fn help_installs_man_page() {
     let page = cargo_home.join("share/man/man1/runuz.1");
     let content = std::fs::read_to_string(&page).unwrap();
     assert!(content.contains(".TH RUNUZ 1"), "not a roff man page: {content}");
+}
+
+#[test]
+fn help_refreshes_a_stale_man_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let cargo_home = dir.path().join("cargo_home");
+    let page = cargo_home.join("share/man/man1/runuz.1");
+    std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+    std::fs::write(&page, "stale").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_runuz"))
+        .arg("--help")
+        .env("CARGO_HOME", &cargo_home)
+        .env("HOME", dir.path().join("home"))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(std::fs::read_to_string(&page).unwrap().contains(".TH RUNUZ 1"));
+}
+
+fn runuz_stdin(args: &[&str], input: &str) -> (bool, String, String) {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_runuz"))
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+#[test]
+fn new_source_dash_reads_stdin() {
+    let f = tmp_file("fn alpha() {}\n", "rs");
+    let body = "fn alpha() -> &'static str {\n    \"$HOME `quoted` \\\"x\\\"\"\n}";
+    let (ok, stdout, stderr) = runuz_stdin(&["replace", "--file-path", f.path().to_str().unwrap(), "--symbol", "alpha", "--new-source", "-"], body);
+    assert!(ok, "{stdout}{stderr}");
+    assert_eq!(std::fs::read_to_string(f.path()).unwrap(), format!("{body}\n"));
+}
+
+#[test]
+fn every_subcommand_rejects_unknown_flags() {
+    let f = tmp_file("fn alpha() {}\n", "rs");
+    let p = f.path().to_str().unwrap();
+    for args in [
+        vec!["create", "--file-path", "/tmp/x.rs", "--new-sorce", "x"],
+        vec!["rename", "--file-path", p, "--symbol", "alpha", "--newname", "b"],
+        vec!["read", "--file-path", p, "--symbl", "alpha"],
+    ] {
+        let (ok, _, stderr) = runuz(&args);
+        assert!(!ok && stderr.contains("unknown flag"), "{args:?}: {stderr}");
+    }
+    let (ok, _, stderr) = runuz(&["read", "--file-path", p, "--symbol", "alpha", "--query", "a"]);
+    assert!(!ok && stderr.contains("at most one"), "{stderr}");
+}
+
+#[test]
+fn writes_keep_mode_symlinks_and_neighbours() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let env = dir.path().join(".env");
+    std::fs::write(&env, "API_KEY=old\n").unwrap();
+    std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (ok, _, stderr) = runuz(&["replace", "--file-path", env.to_str().unwrap(), "--symbol", "slot API_KEY", "--new-source", "new"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(std::fs::read_to_string(&env).unwrap(), "API_KEY=new\n");
+    assert_eq!(std::fs::metadata(&env).unwrap().permissions().mode() & 0o777, 0o600);
+
+    let real = dir.path().join("real.toml");
+    let link = dir.path().join("link.toml");
+    std::fs::write(&real, "a = 1\n").unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let (ok, _, stderr) = runuz(&["replace", "--file-path", link.to_str().unwrap(), "--symbol", "slot a", "--new-source", "2"]);
+    assert!(ok, "{stderr}");
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read_to_string(&real).unwrap(), "a = 2\n");
+
+    std::fs::write(dir.path().join("foo.tmp"), "notes").unwrap();
+    let code = dir.path().join("foo.rs");
+    std::fs::write(&code, "fn a() {}\n").unwrap();
+    let (ok, _, stderr) = runuz(&["replace", "--file-path", code.to_str().unwrap(), "--symbol", "a", "--new-source", "fn a() { 1; }"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(std::fs::read_to_string(dir.path().join("foo.tmp")).unwrap(), "notes");
+}
+
+#[test]
+fn man_page_cargo_example_works() {
+    let f = tmp_file("[package]\nname = \"x\"\nversion = \"0.3.0\"\n\n[dependencies]\nserde = \"1\"\n", "toml");
+    let (ok, _, stderr) = runuz(&["replace", "--file-path", f.path().to_str().unwrap(), "--symbol", "slot package.version", "--new-source", "\"0.4.0\""]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(f.path()).unwrap(),
+        "[package]\nname = \"x\"\nversion = \"0.4.0\"\n\n[dependencies]\nserde = \"1\"\n"
+    );
 }

@@ -2,6 +2,8 @@ use std::path::Path;
 
 use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator};
 
+use crate::layout::{alone_before, LineIndex};
+
 pub(crate) mod calls;
 pub(crate) mod outline;
 pub(crate) mod query;
@@ -9,6 +11,8 @@ pub(crate) mod subwalk;
 pub(crate) mod symbol;
 
 pub(crate) use symbol::{Symbol, SymbolKind};
+
+const NAMES_SHOWN: usize = 24;
 
 pub fn is_code_file(path: &Path) -> bool {
     detect_language(path).is_some()
@@ -50,8 +54,8 @@ impl LangSpec {
             LangSpec::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
             LangSpec::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             LangSpec::Tsx        => tree_sitter_typescript::LANGUAGE_TSX.into(),
-            LangSpec::Xml         => tree_sitter_xml::LANGUAGE_XML.into(),
-            LangSpec::Html        => tree_sitter_html::LANGUAGE.into(),
+            LangSpec::Xml        => tree_sitter_xml::LANGUAGE_XML.into(),
+            LangSpec::Html       => tree_sitter_html::LANGUAGE.into(),
         }
     }
 
@@ -63,9 +67,17 @@ impl LangSpec {
             LangSpec::JavaScript => "javascript",
             LangSpec::TypeScript => "typescript",
             LangSpec::Tsx        => "tsx",
-            LangSpec::Xml         => "xml",
-            LangSpec::Html        => "html",
+            LangSpec::Xml        => "xml",
+            LangSpec::Html       => "html",
         }
+    }
+
+    pub(crate) fn indent_is_syntax(self) -> bool {
+        self == LangSpec::Python
+    }
+
+    fn is_js_family(self) -> bool {
+        matches!(self, LangSpec::JavaScript | LangSpec::TypeScript | LangSpec::Tsx)
     }
 }
 
@@ -81,145 +93,298 @@ pub(crate) fn file_symbols(source: &str, lang: LangSpec) -> Vec<Symbol> {
         None => return vec![],
     };
     let language = lang.tree_sitter_language();
-    let query_src = query::symbol_query(lang);
-    let q = match Query::new(&language, query_src) {
+    let q = match Query::new(&language, query::symbol_query(lang)) {
         Ok(q) => q,
         Err(_) => return vec![],
     };
-    let capture_names: Vec<&str> = (0..q.capture_names().len())
-        .map(|i| q.capture_names()[i])
-        .collect();
-
+    let capture_names: Vec<&str> = q.capture_names().to_vec();
+    let lines = LineIndex::new(source);
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(&q, tree.root_node(), source.as_bytes());
     let mut out: Vec<Symbol> = Vec::new();
     while let Some(m) = matches.next() {
         let mut name: Option<String> = None;
-        let mut node_for_range: Option<Node> = None;
+        let mut def: Option<Node> = None;
         let mut kind = SymbolKind::Other;
         for cap in m.captures {
             let cap_name = capture_names[cap.index as usize];
             if let Some(tag) = cap_name.strip_suffix(".def") {
-                node_for_range = Some(cap.node);
+                def = Some(cap.node);
                 kind = SymbolKind::from_tag(tag);
-            } else if cap_name.ends_with(".name") {
-                if let Ok(s) = cap.node.utf8_text(source.as_bytes()) {
+            } else if cap_name.ends_with(".name")
+                && let Ok(s) = cap.node.utf8_text(source.as_bytes()) {
                     name = Some(s.to_string());
                 }
-            }
         }
-        if let (Some(sym_name), Some(node)) = (name, node_for_range) {
-            let start_byte = start_with_attributes(node);
-            let end_byte = node.end_byte();
-            let start_row = node.start_position().row + 1;
-            let end_row = node.end_position().row + 1;
-            out.push(Symbol { name: sym_name, kind, start_byte, end_byte, start_row, end_row });
+        let (Some(name), Some(node)) = (name, def) else { continue };
+        if kind == SymbolKind::Other {
+            continue;
         }
+        let outer = widen(node, lang);
+        let start_byte = leading_start(outer, source, lang);
+        let end_byte = outer.end_byte();
+        if out.iter().any(|s| s.name == name && s.node_start == node.start_byte() && s.node_end == node.end_byte()) {
+            continue;
+        }
+        out.push(Symbol {
+            name,
+            kind,
+            start_byte,
+            end_byte,
+            start_row: lines.row(start_byte),
+            end_row: lines.last_row(start_byte, end_byte),
+            node_start: node.start_byte(),
+            node_end: node.end_byte(),
+        });
     }
-    out.sort_by_key(|s| s.start_byte);
-    out.retain(|s| s.kind != SymbolKind::Other);
+    out.sort_by(|a, b| a.start_byte.cmp(&b.start_byte).then(b.end_byte.cmp(&a.end_byte)));
     out
 }
 
-fn start_with_attributes(node: Node) -> usize {
+fn count_kind(node: Node, kinds: &[&str]) -> usize {
+    let mut cur = node.walk();
+    node.children(&mut cur).filter(|c| kinds.contains(&c.kind())).count()
+}
+
+fn widen<'t>(node: Node<'t>, lang: LangSpec) -> Node<'t> {
+    let mut node = node;
+    match lang {
+        LangSpec::Go => {
+            const SPECS: &[&str] = &["const_spec", "var_spec", "type_spec", "type_alias"];
+            if SPECS.contains(&node.kind()) {
+                let mut parent = node.parent();
+                if let Some(p) = parent.filter(|p| p.kind() == "var_spec_list") {
+                    parent = if count_kind(p, SPECS) == 1 { p.parent() } else { None };
+                }
+                if let Some(p) = parent {
+                    let grouping = matches!(p.kind(), "const_declaration" | "var_declaration" | "type_declaration");
+                    if grouping && count_kind(p, SPECS) <= 1 {
+                        node = p;
+                    }
+                }
+            }
+        }
+        l if l.is_js_family() => {
+            if node.kind() == "variable_declarator" {
+                match node.parent() {
+                    Some(p) if count_kind(p, &["variable_declarator"]) == 1 => node = p,
+                    _ => return node,
+                }
+            }
+            if let Some(p) = node.parent().filter(|p| p.kind() == "export_statement") {
+                node = p;
+            }
+        }
+        LangSpec::Python => {
+            if let Some(p) = node.parent().filter(|p| p.kind() == "decorated_definition") {
+                node = p;
+            }
+        }
+        _ => {}
+    }
+    node
+}
+
+fn leading_start(node: Node, source: &str, lang: LangSpec) -> usize {
     let mut start = node.start_byte();
+    let mut top_row = node.start_position().row;
     let mut sibling = node.prev_sibling();
     while let Some(sib) = sibling {
-        let kind = sib.kind();
-        if kind == "attribute_item" || kind == "inner_attribute_item" {
-            start = sib.start_byte();
-            sibling = sib.prev_sibling();
-        } else {
+        let text = &source[sib.byte_range()];
+        let adjacent = sib.end_position().row + 1 >= top_row && alone_before(source, sib.start_byte());
+        let attached = match lang {
+            LangSpec::Rust => match sib.kind() {
+                "attribute_item" => true,
+                "line_comment" => text.starts_with("///") && !text.starts_with("////"),
+                "block_comment" => text.starts_with("/**") && !text.starts_with("/***") && text != "/**/",
+                _ => false,
+            },
+            LangSpec::Go => sib.kind() == "comment" && adjacent,
+            l if l.is_js_family() => match sib.kind() {
+                "decorator" => true,
+                "comment" => text.starts_with("/**") && adjacent,
+                _ => false,
+            },
+            _ => false,
+        };
+        if !attached {
             break;
         }
+        start = sib.start_byte();
+        top_row = sib.start_position().row;
+        sibling = sib.prev_sibling();
     }
     start
 }
 
-pub(crate) fn resolve_path(
-    source: &str,
-    lang: LangSpec,
-    path: &str,
-) -> Result<(usize, usize, usize, usize), String> {
+pub(crate) fn resolve_path(source: &str, lang: LangSpec, path: &str) -> Result<Symbol, String> {
+    if path == "imports" {
+        return imports_symbol(source, lang).ok_or_else(|| "no import block found in source".to_string());
+    }
     let segs: Vec<&str> = path.split('.').collect();
-    let first_alias_idx = segs.iter().position(|s| subwalk::parse_segment(s).is_some());
-    let (name_segs, alias_segs_raw): (Vec<&str>, Vec<&str>) = match first_alias_idx {
-        Some(i) => (segs[..i].to_vec(), segs[i..].to_vec()),
-        None => (segs.clone(), vec![]),
+    let first_alias = segs.iter().position(|s| subwalk::parse_segment(s).is_some());
+    let (name_segs, alias_raw) = match first_alias {
+        Some(i) => (&segs[..i], &segs[i..]),
+        None => (&segs[..], &segs[segs.len()..]),
     };
-    if name_segs.is_empty() { return Err("empty symbol path".into()); }
-
+    if name_segs.is_empty() || name_segs.iter().any(|s| s.is_empty()) {
+        return Err(format!("empty segment in symbol path '{path}'"));
+    }
     let symbols = file_symbols(source, lang);
-    let named = resolve_named(&symbols, &name_segs)?;
-
-    if alias_segs_raw.is_empty() {
-        return Ok((named.start_byte, named.end_byte, named.start_row, named.end_row));
+    let named = resolve_named(&symbols, name_segs)?;
+    if alias_raw.is_empty() {
+        return Ok(Symbol { name: path.to_string(), ..named.clone() });
     }
-
-    let alias_segs: Vec<subwalk::AliasSegment> = alias_segs_raw.iter()
-        .filter_map(|s| subwalk::parse_segment(s))
-        .collect();
-    if alias_segs.len() != alias_segs_raw.len() {
-        return Err(format!("unrecognized sub-symbol segment in '{path}'"));
+    let mut aliases = Vec::new();
+    for raw in alias_raw {
+        aliases.push(subwalk::parse_segment(raw)
+            .ok_or_else(|| format!("'{raw}' in '{path}' is not a sub-walk word (body, when, otherwise, loop, try, return, call)"))?);
     }
-
     let tree = parse(source, lang).ok_or_else(|| "parser unavailable".to_string())?;
-    let root = tree.root_node();
-    let target_node = root.descendant_for_byte_range(named.start_byte, named.end_byte)
+    let target = tree.root_node()
+        .descendant_for_byte_range(named.node_start, named.node_end)
         .ok_or_else(|| format!("cannot locate node for '{path}'"))?;
-    let final_node = subwalk::resolve_subpath(target_node, &alias_segs, lang)
-        .ok_or_else(|| format!("cannot resolve sub-symbol '{path}'"))?;
-    let start_byte = final_node.start_byte();
-    let end_byte = final_node.end_byte();
-    let start_row = final_node.start_position().row + 1;
-    let end_row = final_node.end_position().row + 1;
-    Ok((start_byte, end_byte, start_row, end_row))
+    let found = subwalk::resolve_subpath(target, &aliases, lang)?;
+    let lines = LineIndex::new(source);
+    Ok(Symbol {
+        name: path.to_string(),
+        kind: SymbolKind::Other,
+        start_byte: found.start_byte(),
+        end_byte: found.end_byte(),
+        start_row: lines.row(found.start_byte()),
+        end_row: lines.last_row(found.start_byte(), found.end_byte()),
+        node_start: found.start_byte(),
+        node_end: found.end_byte(),
+    })
 }
 
-fn resolve_named<'a>(symbols: &'a [Symbol], segs: &[&str]) -> Result<&'a Symbol, String> {
-    if segs.is_empty() { return Err("empty symbol path".into()); }
+pub(crate) fn split_pin(seg: &str) -> (&str, Option<usize>) {
+    if let Some((name, n)) = seg.rsplit_once('#')
+        && let Ok(n) = n.parse::<usize>()
+            && n > 0 && !name.is_empty() {
+                return (name, Some(n));
+            }
+    (seg, None)
+}
 
-    let first = segs[0];
-    let matches: Vec<&Symbol> = symbols.iter().filter(|s| s.name == first).collect();
-    if matches.is_empty() {
-        return Err(format!("symbol '{first}' not found"));
+fn describe(list: &[&Symbol], bare: &str) -> String {
+    list.iter().enumerate().map(|(i, s)| {
+        format!("{bare}#{} = {} {} L{}-L{}", i + 1, s.kind.tag(), s.name, s.start_row, s.end_row)
+    }).collect::<Vec<_>>().join(", ")
+}
+
+fn names_of(list: &[&Symbol]) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for s in list {
+        if !names.contains(&s.name.as_str()) {
+            names.push(&s.name);
+        }
     }
-    if matches.len() > 1 && segs.len() == 1 {
-        let list: Vec<String> = matches.iter().map(|s| {
-            format!("{} {} (L{}-L{})", s.kind.tag(), s.name, s.start_row, s.end_row)
-        }).collect();
+    let more = names.len().saturating_sub(NAMES_SHOWN);
+    let mut shown = names.into_iter().take(NAMES_SHOWN).collect::<Vec<_>>().join(", ");
+    if more > 0 {
+        shown.push_str(&format!(", … {more} more"));
+    }
+    if shown.is_empty() { "(none)".into() } else { shown }
+}
+
+fn inside(child: &Symbol, parent: &Symbol) -> bool {
+    child.node_start >= parent.node_start
+        && child.node_end <= parent.node_end
+        && (child.node_start, child.node_end) != (parent.node_start, parent.node_end)
+}
+
+pub(crate) fn resolve_named<'a>(symbols: &'a [Symbol], segs: &[&str]) -> Result<&'a Symbol, String> {
+    let (first, pin) = split_pin(segs[0]);
+    let mut candidates: Vec<&Symbol> = symbols.iter().filter(|s| s.name == first).collect();
+    if candidates.is_empty() {
+        let top: Vec<&Symbol> = symbols.iter().filter(|s| !symbols.iter().any(|p| inside(s, p))).collect();
+        return Err(format!("symbol '{first}' not found. Top-level symbols: {}", names_of(&top)));
+    }
+    if let Some(n) = pin {
+        let picked = *candidates.get(n - 1).ok_or_else(|| format!(
+            "'{}' has {} match(es); {} is out of range: {}",
+            first, candidates.len(), segs[0], describe(&candidates, first)
+        ))?;
+        candidates = vec![picked];
+    } else if candidates.len() > 1 && segs.len() == 1 {
         return Err(format!(
-            "symbol '{first}' is ambiguous - {} matches; qualify the path (e.g. 'Type.{first}' or 'Type.{first}#N'): {}",
-            matches.len(), list.join(", ")
+            "symbol '{first}' is ambiguous: {}. Pin one with #N or qualify it with its container",
+            describe(&candidates, first)
         ));
     }
-    let mut candidates: Vec<&Symbol> = matches;
-    for &seg in &segs[1..] {
+    for (depth, raw) in segs.iter().enumerate().skip(1) {
+        let (seg, pin) = split_pin(raw);
         let mut children: Vec<&Symbol> = Vec::new();
         for parent in &candidates {
-            let inner = symbols.iter().find(|s| {
-                s.name == seg && s.start_byte > parent.start_byte && s.end_byte <= parent.end_byte
-            });
-            if let Some(s) = inner {
-                children.push(s);
+            for s in symbols.iter().filter(|s| s.name == seg && inside(s, parent)) {
+                if !children.iter().any(|c| std::ptr::eq(*c, s)) {
+                    children.push(s);
+                }
             }
         }
         if children.is_empty() {
-            let names: Vec<&str> = candidates.iter().map(|s| s.name.as_str()).collect();
-            return Err(format!("symbol '{seg}' not found inside '{}'", names.join(", ")));
+            let within: Vec<&Symbol> = symbols.iter()
+                .filter(|s| candidates.iter().any(|p| inside(s, p)))
+                .collect();
+            return Err(format!(
+                "symbol '{seg}' not found inside '{}'. Inside it: {}",
+                segs[..depth].join("."), names_of(&within)
+            ));
+        }
+        if let Some(n) = pin {
+            let picked = *children.get(n - 1).ok_or_else(|| format!(
+                "'{seg}' has {} match(es) inside '{}'; {raw} is out of range: {}",
+                children.len(), segs[..depth].join("."), describe(&children, seg)
+            ))?;
+            children = vec![picked];
         }
         candidates = children;
     }
     if candidates.len() > 1 {
-        let list: Vec<String> = candidates.iter().map(|s| {
-            format!("{} {} (L{}-L{})", s.kind.tag(), s.name, s.start_row, s.end_row)
-        }).collect();
+        let last = split_pin(segs[segs.len() - 1]).0;
         return Err(format!(
-            "symbol path '{}' is ambiguous - {} matches; add #N to disambiguate: {}",
-            segs.join("."), candidates.len(), list.join(", ")
+            "symbol path '{}' is ambiguous: {}. Pin one with #N",
+            segs.join("."), describe(&candidates, last)
         ));
     }
     Ok(candidates[0])
+}
+
+pub(crate) fn imports_symbol(source: &str, lang: LangSpec) -> Option<Symbol> {
+    const IMPORTS: &[&str] = &[
+        "use_declaration", "extern_crate_declaration", "import_statement",
+        "import_from_statement", "future_import_statement", "import_declaration",
+        "require_statement", "preproc_include",
+    ];
+    const BETWEEN: &[&str] = &["line_comment", "block_comment", "comment"];
+    let tree = parse(source, lang)?;
+    let root = tree.root_node();
+    let mut cur = root.walk();
+    let mut span: Option<(usize, usize)> = None;
+    for child in root.children(&mut cur) {
+        let kind = child.kind();
+        if IMPORTS.contains(&kind) {
+            span = Some(match span {
+                None => (child.start_byte(), child.end_byte()),
+                Some((s, _)) => (s, child.end_byte()),
+            });
+        } else if span.is_some() && !BETWEEN.contains(&kind) {
+            break;
+        }
+    }
+    let (start_byte, end_byte) = span?;
+    let lines = LineIndex::new(source);
+    Some(Symbol {
+        name: "imports".into(),
+        kind: SymbolKind::Imports,
+        start_byte,
+        end_byte,
+        start_row: lines.row(start_byte),
+        end_row: lines.last_row(start_byte, end_byte),
+        node_start: start_byte,
+        node_end: end_byte,
+    })
 }
 
 pub(crate) fn enclosing_symbol(symbols: &[Symbol], byte: usize) -> Option<&Symbol> {
@@ -237,26 +402,61 @@ pub(crate) fn enclosing_symbol(symbols: &[Symbol], byte: usize) -> Option<&Symbo
 
 pub(crate) fn validate_syntax(source: &str, lang: LangSpec) -> Result<(), String> {
     let tree = parse(source, lang).ok_or_else(|| "parser unavailable".to_string())?;
-    let root = tree.root_node();
-    if root.has_error() {
-        let (row, col) = first_error_position(root);
-        return Err(format!("syntax error at line {}, column {}", row + 1, col + 1));
+    let errors = syntax_errors(&tree, source, lang);
+    match errors.first() {
+        None => Ok(()),
+        Some(e) => Err(e.describe(&LineIndex::new(source))),
     }
-    Ok(())
 }
 
-fn error_ranges(node: Node, src: &[u8]) -> Vec<(usize, usize, String)> {
-    let mut out = Vec::new();
-    let mut cursor = node.walk();
-    let mut done = false;
-    while !done {
-        let n = cursor.node();
-        if n.is_error() || n.is_missing() {
-            let s = n.start_byte();
-            let e = n.end_byte();
-            let text = String::from_utf8_lossy(&src[s..e]).into_owned();
-            out.push((s, e, text));
+#[derive(Debug, Clone, PartialEq)]
+struct SyntaxError {
+    start: usize,
+    end: usize,
+    text: String,
+    missing: Option<String>,
+}
+
+impl SyntaxError {
+    fn describe(&self, lines: &LineIndex) -> String {
+        let at = format!("line {}, column {}", lines.row(self.start), lines.col(self.start));
+        match &self.missing {
+            Some(kind) => format!("syntax error at {at}: missing `{kind}`"),
+            None => {
+                let snippet: String = self.text.trim().chars().take(40).collect();
+                format!("syntax error at {at} near `{snippet}`")
+            }
         }
+    }
+}
+
+fn syntax_errors(tree: &tree_sitter::Tree, source: &str, lang: LangSpec) -> Vec<SyntaxError> {
+    let mut errors = error_nodes(tree.root_node(), source.as_bytes());
+    if lang == LangSpec::Python {
+        python_indent_errors(tree.root_node(), &mut errors);
+        errors.sort_by_key(|e| e.start);
+    }
+    errors
+}
+
+fn python_indent_errors(root: Node, out: &mut Vec<SyntaxError>) {
+    let mut cursor = root.walk();
+    loop {
+        let n = cursor.node();
+        if n.kind() == "block"
+            && let Some(owner) = n.parent() {
+                let opener = owner.start_position();
+                let body = n.start_position();
+                let hollow = n.named_child_count() == 0;
+                if hollow || (body.row > opener.row && body.column <= opener.column) {
+                    out.push(SyntaxError {
+                        start: n.start_byte(),
+                        end: n.start_byte(),
+                        text: String::new(),
+                        missing: Some("indented block".into()),
+                    });
+                }
+            }
         if cursor.goto_first_child() {
             continue;
         }
@@ -265,80 +465,111 @@ fn error_ranges(node: Node, src: &[u8]) -> Vec<(usize, usize, String)> {
                 break;
             }
             if !cursor.goto_parent() {
-                done = true;
-                break;
+                return;
             }
         }
     }
-    out
+}
+
+fn error_nodes(node: Node, src: &[u8]) -> Vec<SyntaxError> {
+    let mut out = Vec::new();
+    let mut cursor = node.walk();
+    loop {
+        let n = cursor.node();
+        let descend = if n.is_error() || n.is_missing() {
+            out.push(SyntaxError {
+                start: n.start_byte(),
+                end: n.end_byte(),
+                text: String::from_utf8_lossy(&src[n.start_byte()..n.end_byte()]).into_owned(),
+                missing: n.is_missing().then(|| n.kind().to_string()),
+            });
+            false
+        } else {
+            n.has_error()
+        };
+        if descend && cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return out;
+            }
+        }
+    }
 }
 
 pub(crate) fn validate_edited(
     original: &str,
     result: &str,
     lang: LangSpec,
-    ranges: &[(usize, usize)],
+    changes: &[(usize, usize, usize)],
 ) -> Result<(), String> {
+    let res_tree = parse(result, lang).ok_or_else(|| "parser unavailable".to_string())?;
+    let res_errors = syntax_errors(&res_tree, result, lang);
+    if res_errors.is_empty() {
+        return Ok(());
+    }
     let orig_tree = parse(original, lang).ok_or_else(|| "parser unavailable".to_string())?;
-    let res_tree  = parse(result,  lang).ok_or_else(|| "parser unavailable".to_string())?;
+    let orig_errors = syntax_errors(&orig_tree, original, lang);
 
-    let orig_errors = error_ranges(orig_tree.root_node(), original.as_bytes());
-    let res_errors  = error_ranges(res_tree.root_node(),  result.as_bytes());
-
-    let in_edit_range: Vec<_> = res_errors.iter().filter(|(s, e, _)| {
-        ranges.iter().any(|(rs, re)| *s < *re && *e > *rs)
+    let mut sorted = changes.to_vec();
+    sorted.sort_by_key(|c| c.0);
+    let mut delta: isize = 0;
+    let edited: Vec<(usize, usize)> = sorted.iter().map(|&(s, e, n)| {
+        let at = (s as isize + delta) as usize;
+        delta += n as isize - (e - s) as isize;
+        (at, at + n)
     }).collect();
-
-    if in_edit_range.is_empty() {
-        return Ok(());
-    }
-
-    let truly_new: Vec<_> = in_edit_range.iter().filter(|(s, e, text)| {
-        !orig_errors.iter().any(|(os, oe, ot)| *s == *os && *e == *oe && *text == *ot)
-    }).collect();
-
-    if truly_new.is_empty() {
-        return Ok(());
-    }
-
-    let (row, col) = first_error_position(res_tree.root_node());
-    let pre_existing: Vec<String> = orig_errors.iter()
-        .filter(|(s, e, _)| !ranges.iter().any(|(rs, re)| *s < *re && *e > *rs))
-        .map(|(_, _, text)| text.clone())
+    let shift = |pos: usize, is_end: bool| -> usize {
+        let mut d: isize = 0;
+        for &(s, e, n) in &sorted {
+            let before = if s == e { if is_end { s < pos } else { s <= pos } } else { e <= pos };
+            if before {
+                d += n as isize - (e - s) as isize;
+            }
+        }
+        (pos as isize + d) as usize
+    };
+    let carried: Vec<SyntaxError> = orig_errors.iter()
+        .filter(|err| sorted.iter().all(|&(s, e, _)| err.end <= s || err.start >= e))
+        .map(|err| SyntaxError { start: shift(err.start, false), end: shift(err.end, true), ..err.clone() })
         .collect();
-
-    let mut msg = format!(
-        "edit introduced syntax error at line {}, column {}",
-        row + 1, col + 1
-    );
-    if !pre_existing.is_empty() {
-        msg.push_str(&format!(
-            ". File also has {} pre-existing error(s): {}",
-            pre_existing.len(),
-            pre_existing.join(", ")
-        ));
+    let fresh: Vec<&SyntaxError> = res_errors.iter()
+        .filter(|err| !carried.iter().any(|c| c.start == err.start && c.end == err.end && c.text == err.text))
+        .collect();
+    if fresh.is_empty() {
+        return Ok(());
+    }
+    let touches = |err: &SyntaxError| edited.iter().any(|&(s, e)| err.start <= e && err.end >= s);
+    let blame = fresh.iter().find(|e| touches(e)).copied();
+    let culprit = match (orig_errors.is_empty(), blame) {
+        (_, Some(err)) => err,
+        (true, None) => fresh[0],
+        (false, None) => return Ok(()),
+    };
+    let lines = LineIndex::new(result);
+    let mut msg = format!("edit introduced {}", culprit.describe(&lines));
+    if !orig_errors.is_empty() {
+        msg.push_str(&format!(". The file already had {} syntax error(s) before this edit", orig_errors.len()));
     }
     Err(msg)
-}
-
-fn first_error_position(node: Node) -> (usize, usize) {
-    if node.is_error() || node.is_missing() {
-        let p = node.start_position();
-        return (p.row, p.column);
-    }
-    let mut cur = node.walk();
-    for child in node.children(&mut cur) {
-        if child.has_error() {
-            return first_error_position(child);
-        }
-    }
-    let p = node.start_position();
-    (p.row, p.column)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names(src: &str, lang: LangSpec) -> Vec<String> {
+        file_symbols(src, lang).into_iter().map(|s| s.name).collect()
+    }
+
+    fn text_of<'a>(src: &'a str, lang: LangSpec, path: &str) -> &'a str {
+        let s = resolve_path(src, lang, path).unwrap();
+        &src[s.start_byte..s.end_byte]
+    }
 
     #[test]
     fn detect_basic_extensions() {
@@ -350,187 +581,162 @@ mod tests {
 
     #[test]
     fn rust_parses_and_finds_functions() {
-        let src = r#"
-            fn alpha() -> i32 { 1 }
-            fn beta(x: i32) -> i32 { x + 1 }
-            struct Carrier { field: u32 }
-            impl Carrier { fn method(&self) -> u32 { self.field } }
-        "#;
-        let syms = file_symbols(src, LangSpec::Rust);
-        let names: Vec<_> = syms.iter().map(|s| s.name.as_str()).collect();
-        assert!(names.contains(&"alpha"), "alpha missing: {:?}", names);
-        assert!(names.contains(&"beta"), "beta missing: {:?}", names);
-        assert!(names.contains(&"Carrier"), "Carrier missing: {:?}", names);
-        assert!(names.contains(&"method"), "method missing: {:?}", names);
+        let src = "fn alpha() -> i32 { 1 }\nfn beta(x: i32) -> i32 { x + 1 }\nstruct Carrier { field: u32 }\nimpl Carrier { fn method(&self) -> u32 { self.field } }\n";
+        let n = names(src, LangSpec::Rust);
+        for want in ["alpha", "beta", "Carrier", "method", "field"] {
+            assert!(n.contains(&want.to_string()), "{want} missing: {n:?}");
+        }
     }
 
     #[test]
     fn rust_syntax_error_detected() {
-        let bad = "fn x( { not valid }";
-        assert!(validate_syntax(bad, LangSpec::Rust).is_err());
-    }
-
-    #[test]
-    fn rust_clean_passes_syntax() {
-        let ok = "fn x() -> u32 { 42 }";
-        assert!(validate_syntax(ok, LangSpec::Rust).is_ok());
+        assert!(validate_syntax("fn x( { not valid }", LangSpec::Rust).is_err());
+        assert!(validate_syntax("fn x() -> u32 { 42 }", LangSpec::Rust).is_ok());
     }
 
     #[test]
     fn python_finds_functions_and_classes() {
-        let src = r#"
-def alpha():
-    return 1
-
-class Beta:
-    def method(self):
-        return 2
-"#;
-        let syms = file_symbols(src, LangSpec::Python);
-        let names: Vec<_> = syms.iter().map(|s| s.name.as_str()).collect();
-        assert!(names.contains(&"alpha"), "alpha missing: {:?}", names);
-        assert!(names.contains(&"Beta"),  "Beta missing: {:?}", names);
-        assert!(names.contains(&"method"), "method missing: {:?}", names);
+        let src = "def alpha():\n    return 1\n\nclass Beta:\n    def method(self):\n        return 2\n";
+        assert_eq!(names(src, LangSpec::Python), vec!["alpha", "Beta", "method"]);
     }
 
     #[test]
     fn bare_name_ambiguous_fails_loudly() {
         let src = "pub fn empty() -> Baseline { Baseline::new() }\nstruct Baseline { }\nimpl Baseline { fn empty() -> Self { Self {} } }\n";
-        let r = resolve_path(src, LangSpec::Rust, "empty");
-        assert!(r.is_err(), "should be ambiguous: {:?}", r);
-        let msg = r.unwrap_err();
-        assert!(msg.contains("ambiguous"), "msg: {msg}");
-        let ok = resolve_path(src, LangSpec::Rust, "Baseline.empty");
-        assert!(ok.is_ok(), "qualified path should resolve: {:?}", ok);
+        let msg = resolve_path(src, LangSpec::Rust, "empty").unwrap_err();
+        assert!(msg.contains("ambiguous") && msg.contains("empty#2"), "msg: {msg}");
+        assert!(resolve_path(src, LangSpec::Rust, "Baseline.empty").is_ok());
+    }
+
+    #[test]
+    fn pins_pick_struct_and_impl_apart() {
+        let src = "struct Foo;\nimpl Foo { fn x(&self) {} }\n";
+        assert_eq!(text_of(src, LangSpec::Rust, "Foo#1"), "struct Foo;");
+        assert_eq!(text_of(src, LangSpec::Rust, "Foo#2"), "impl Foo { fn x(&self) {} }");
+        assert_eq!(text_of(src, LangSpec::Rust, "Foo.x"), "fn x(&self) {}");
+        assert!(resolve_path(src, LangSpec::Rust, "Foo#3").unwrap_err().contains("out of range"));
+    }
+
+    #[test]
+    fn generic_and_trait_impls_are_named_by_type() {
+        let src = "struct W<T>(T);\nimpl<T> W<T> { fn a(&self) {} }\nimpl std::fmt::Display for W<u8> { fn fmt(&self) {} }\n";
+        assert_eq!(text_of(src, LangSpec::Rust, "W#2.a"), "fn a(&self) {}");
+        assert_eq!(text_of(src, LangSpec::Rust, "W.fmt"), "fn fmt(&self) {}");
+    }
+
+    #[test]
+    fn missing_symbol_lists_what_exists() {
+        let src = "fn alpha() {}\nstruct Beta { x: u8 }\n";
+        let msg = resolve_path(src, LangSpec::Rust, "gamma").unwrap_err();
+        assert!(msg.contains("alpha") && msg.contains("Beta") && !msg.contains(" x"), "msg: {msg}");
+        let msg = resolve_path(src, LangSpec::Rust, "Beta.y").unwrap_err();
+        assert!(msg.contains("Inside it: x"), "msg: {msg}");
     }
 
     #[test]
     fn struct_field_resolves_as_nested_symbol() {
         let src = "struct Record {\n    ts: u64,\n    reference: Option<String>,\n}\n";
-        let r = resolve_path(src, LangSpec::Rust, "Record.reference");
-        assert!(r.is_ok(), "field should resolve: {:?}", r);
-        let (_, _, srow, erow) = r.unwrap();
-        assert_eq!(srow, 3, "field starts row 3");
-        assert_eq!(erow, 3, "field ends row 3");
+        let s = resolve_path(src, LangSpec::Rust, "Record.reference").unwrap();
+        assert_eq!((s.start_row, s.end_row), (3, 3));
     }
 
     #[test]
-    fn rust_nested_functions_found() {
-        let src = r#"
-            fn outer() -> i32 {
-                fn inner() -> i32 { 1 }
-                inner()
-            }
-        "#;
-        let syms = file_symbols(src, LangSpec::Rust);
-        let names: Vec<_> = syms.iter().map(|s| s.name.as_str()).collect();
-        assert!(names.contains(&"outer"), "outer missing: {:?}", names);
-        assert!(names.contains(&"inner"), "inner missing: {:?}", names);
+    fn rust_nested_items_found() {
+        let src = "fn outer() -> i32 {\n    fn inner() -> i32 { 1 }\n    inner()\n}\nmod m {\n    fn deep() {}\n}\n";
+        assert_eq!(names(src, LangSpec::Rust), vec!["outer", "inner", "m", "deep"]);
     }
 
     #[test]
-    fn rust_closure_found() {
-        let src = r#"
-            fn outer() {
-                let f = |x: i32| x + 1;
-            }
-        "#;
-        let syms = file_symbols(src, LangSpec::Rust);
-        let names: Vec<_> = syms.iter().map(|s| s.name.as_str()).collect();
-        assert!(names.contains(&"outer"), "outer missing: {:?}", names);
+    fn rust_range_carries_attributes_and_docs() {
+        let src = "//! crate doc\n\n/// Adds one.\n#[inline]\n/// More.\nfn alpha() -> u32 { 42 }\n";
+        assert_eq!(text_of(src, LangSpec::Rust, "alpha"), "/// Adds one.\n#[inline]\n/// More.\nfn alpha() -> u32 { 42 }");
     }
 
     #[test]
-    fn rust_loop_found() {
-        let src = r#"
-            fn outer() {
-                while true { break; }
-                for i in 0..10 { println!("{}", i); }
-            }
-        "#;
-        let syms = file_symbols(src, LangSpec::Rust);
-        let names: Vec<_> = syms.iter().map(|s| s.name.as_str()).collect();
-        assert!(names.contains(&"outer"), "outer missing: {:?}", names);
+    fn rust_sub_walk_works_under_attributes() {
+        let src = "#[test]\nfn alpha() { if x { a(); } }\n";
+        assert_eq!(text_of(src, LangSpec::Rust, "alpha.when"), "if x { a(); }");
     }
 
     #[test]
-    fn rust_if_found() {
-        let src = r#"
-            fn outer() {
-                if true { println!("yes"); }
-            }
-        "#;
-        let syms = file_symbols(src, LangSpec::Rust);
-        let names: Vec<_> = syms.iter().map(|s| s.name.as_str()).collect();
-        assert!(names.contains(&"outer"), "outer missing: {:?}", names);
+    fn python_range_carries_decorators() {
+        let src = "@app.route(\"/admin\")\ndef admin():\n    return 1\n";
+        assert_eq!(text_of(src, LangSpec::Python, "admin"), src.trim_end());
+        assert_eq!(text_of(src, LangSpec::Python, "admin.return"), "return 1");
     }
 
     #[test]
-    fn rust_match_found() {
-        let src = r#"
-            fn outer() {
-                match x { 1 => "one", _ => "other" }
-            }
-        "#;
-        let syms = file_symbols(src, LangSpec::Rust);
-        let names: Vec<_> = syms.iter().map(|s| s.name.as_str()).collect();
-        assert!(names.contains(&"outer"), "outer missing: {:?}", names);
+    fn js_range_carries_export_and_jsdoc() {
+        let src = "/** Says hi. */\nexport function a() {}\n// loose\n\nfunction b() {}\n";
+        assert_eq!(text_of(src, LangSpec::JavaScript, "a"), "/** Says hi. */\nexport function a() {}");
+        assert_eq!(text_of(src, LangSpec::JavaScript, "b"), "function b() {}");
     }
 
     #[test]
-    fn rust_nested_module_found() {
-        let src = r#"
-            mod outer {
-                fn inner() -> i32 { 1 }
-            }
-        "#;
-        let syms = file_symbols(src, LangSpec::Rust);
-        let names: Vec<_> = syms.iter().map(|s| s.name.as_str()).collect();
-        assert!(names.contains(&"outer"), "outer missing: {:?}", names);
-        assert!(names.contains(&"inner"), "inner missing: {:?}", names);
+    fn ts_method_carries_decorators() {
+        let src = "class A {\n  @Input()\n  name() {}\n}\n";
+        assert_eq!(text_of(src, LangSpec::TypeScript, "A.name"), "@Input()\n  name() {}");
     }
 
     #[test]
-    fn rust_attributes_included_in_symbol_range() {
-        let src = "#[derive(Debug)]\n#[allow(dead_code)]\nfn alpha() -> u32 { 42 }\n";
-        let syms = file_symbols(src, LangSpec::Rust);
-        let alpha = syms.iter().find(|s| s.name == "alpha").expect("alpha missing");
-        let text = &src[alpha.start_byte..alpha.end_byte];
-        assert!(text.starts_with("#[derive(Debug)]"), "should include attributes: {:?}", text);
+    fn js_multi_declarator_splits() {
+        let src = "const a = 1, b = 2;\nexport const c = 3;\n";
+        assert_eq!(text_of(src, LangSpec::JavaScript, "a"), "a = 1");
+        assert_eq!(text_of(src, LangSpec::JavaScript, "c"), "export const c = 3;");
+    }
+
+    #[test]
+    fn go_group_members_split_and_docs_attach() {
+        let src = "package main\n\nconst (\n\tRed = iota\n\tGreen\n)\n\n// Solo is alone.\nconst Solo = 1\n\ntype (\n\tA int\n\tB string\n)\n";
+        assert_eq!(text_of(src, LangSpec::Go, "Red"), "Red = iota");
+        assert_eq!(text_of(src, LangSpec::Go, "Solo"), "// Solo is alone.\nconst Solo = 1");
+        assert_eq!(text_of(src, LangSpec::Go, "B"), "B string");
+    }
+
+    #[test]
+    fn otherwise_walks_the_else_if_chain() {
+        let src = "fn alpha(x: u32) {\n    if x == 1 { a(); } else if x == 2 { b(); } else { c(); }\n}\n";
+        assert_eq!(text_of(src, LangSpec::Rust, "alpha.when.otherwise#2"), "else { c(); }");
+    }
+
+    #[test]
+    fn imports_span_comment_separated_groups() {
+        let src = "use std::fs;\n// io next\nuse std::io;\n\nfn alpha() {}\n";
+        assert_eq!(text_of(src, LangSpec::Rust, "imports"), "use std::fs;\n// io next\nuse std::io;");
+    }
+
+    #[test]
+    fn typescript_finds_functions_classes_consts() {
+        let src = "function alpha(): number { return 1; }\nclass Beta { method(): number { return 2; } }\nconst GAMMA = 42;\ntype Delta = string;\nabstract class Eps {}\n";
+        assert_eq!(names(src, LangSpec::TypeScript), vec!["alpha", "Beta", "method", "GAMMA", "Delta", "Eps"]);
     }
 
     #[test]
     fn validate_edited_allows_preexisting_errors() {
         let original = "fn alpha() -> u32 { 1 }\nfn beta( { ;; }\n";
         let updated = "fn alpha() -> u32 { 99 }\nfn beta( { ;; }\n";
-        let ranges = vec![(0, 26)];
-        let result = validate_edited(original, updated, LangSpec::Rust, &ranges);
-        assert!(result.is_ok(), "pre-existing error should not block edit: {:?}", result);
+        assert!(validate_edited(original, updated, LangSpec::Rust, &[(0, 23, 24)]).is_ok());
     }
 
     #[test]
     fn validate_edited_rejects_introduced_errors() {
         let original = "fn alpha() -> u32 { 1 }\n";
         let updated = "fn alpha( { ;; }\n";
-        let ranges = vec![(0, 26)];
-        let result = validate_edited(original, updated, LangSpec::Rust, &ranges);
-        assert!(result.is_err(), "edit introducing error should be rejected");
+        assert!(validate_edited(original, updated, LangSpec::Rust, &[(0, 23, 16)]).is_err());
     }
 
     #[test]
-    fn typescript_finds_functions_classes_consts() {
-        let src = r#"
-            function alpha(): number { return 1; }
-            class Beta { method(): number { return 2; } }
-            const GAMMA = 42;
-            type Delta = string;
-        "#;
-        let syms = file_symbols(src, LangSpec::TypeScript);
-        let names: Vec<_> = syms.iter().map(|s| s.name.as_str()).collect();
-        assert!(names.contains(&"alpha"), "alpha: {:?}", names);
-        assert!(names.contains(&"Beta"),  "Beta: {:?}", names);
-        assert!(names.contains(&"method"), "method: {:?}", names);
-        assert!(names.contains(&"GAMMA"), "GAMMA: {:?}", names);
-        assert!(names.contains(&"Delta"), "Delta: {:?}", names);
+    fn validate_edited_checks_inserted_text() {
+        let original = "fn alpha() {}\n";
+        let updated = "fn alpha() {}\n\nfn broken( {\n";
+        let err = validate_edited(original, updated, LangSpec::Rust, &[(13, 13, 14)]).unwrap_err();
+        assert!(err.contains("line 3"), "{err}");
+    }
+
+    #[test]
+    fn validate_edited_checks_past_the_old_end() {
+        let original = "fn a() {}\n";
+        let updated = "fn a() {}\nfn b() {}\nfn d() { let x = ; }\n";
+        assert!(validate_edited(original, updated, LangSpec::Rust, &[(0, 10, updated.len())]).is_err());
     }
 }
