@@ -1,6 +1,6 @@
 .TH RUNUZ 1 "December 2026" "runuz 0.3.0" "User Commands"
 .SH NAME
-runuz \- standalone filesystem CLI: read, create, and surgically edit files by symbol and structure
+runuz \- read, search and edit files by their structure
 .SH SYNOPSIS
 .B runuz
 .I command
@@ -126,7 +126,9 @@ with no arguments for the short usage text.
 .SH COMMANDS
 .TP
 .B read
-Filesystem analysis: discover, study, and search.  Works on any file.
+Filesystem analysis: discover, study, and search.  Never writes.
+.B search
+is the same command.  Works on any file.
 .PP
 Output is determined by the file type:
 .RS 4
@@ -516,6 +518,14 @@ for new text and
 for one line of context on each side.  With
 .BR \-\-json ,
 the metadata carries the edited line ranges.
+.SH LANGUAGES
+Rust, Python, Go, JavaScript, TypeScript, TSX, C, C++, Java, Ruby, Zig,
+Bash, HTML and XML are parsed as code, chosen by extension.  A file
+without one is chosen by its
+.B #!
+line (sh, bash, dash, ksh, python, ruby, node).  JSON, TOML, YAML, env
+and markdown are read through their own structure; any other text is
+addressed by token, line or paragraph.
 .SH PATH RESOLUTION
 For
 .BR read ,
@@ -530,7 +540,9 @@ accepts:
 An absolute path to a file.
 .TP
 .B directory
-An absolute directory; the tool walks it.
+A directory; the tool walks all of it, skipping hidden directories and
+build output (target, node_modules, dist, build and the like).  Symlinks
+are not followed.
 .TP
 .B glob
 A pattern such as

@@ -16,6 +16,7 @@ fn call_query(lang: LangSpec) -> &'static str {
         LangSpec::Java       => JAVA_CALLS,
         LangSpec::Ruby       => RUBY_CALLS,
         LangSpec::Zig        => ZIG_CALLS,
+        LangSpec::Bash       => BASH_CALLS,
     }
 }
 
@@ -107,6 +108,12 @@ const ZIG_CALLS: &str = r#"
     member: (identifier) @call.name))
 "#;
 
+const BASH_CALLS: &str = r#"
+(command
+  name: (command_name
+    (word) @call.name))
+"#;
+
 const NOISE: &[&str] = &[
     "into", "from", "new", "default", "Some", "None", "Ok", "Err",
     "unwrap", "expect", "unwrap_or", "unwrap_or_else", "ok_or_else", "map", "map_or",
@@ -127,6 +134,8 @@ const NOISE: &[&str] = &[
     "printf", "fprintf", "sprintf", "snprintf", "malloc", "free", "memcpy", "memset", "strlen",
     "puts", "each", "require", "require_relative", "raise", "attr_reader", "attr_accessor",
     "size", "add", "put", "equals", "hashCode", "toString", "valueOf", "deinit", "init",
+    "echo", "printf", "cd", "set", "test", "exit", "return", "local", "export", "shift", "read",
+    "grep", "sed", "awk", "cat", "mkdir", "rm", "cp", "mv", "ls", "true", "false",
 ];
 
 pub(crate) fn call_sites(source: &str, lang: LangSpec) -> Vec<(usize, String)> {

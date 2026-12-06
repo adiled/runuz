@@ -70,8 +70,17 @@ for f in "${VERSIONED_FILES[@]}"; do
             -e "s/\.version = \"$OLD_VER\"/.version = \"$NEW_VER\"/" "$f"
 done
 
-# Update Cargo.lock to match
-cargo generate-lockfile
+# Update Cargo.lock to match, touching only this crate's own entry
+cargo update --workspace
+
+# Build, test and install the exact version being tagged
+cargo test --locked
+cargo install --path . --locked --force
+INSTALLED="$(runuz --version | awk '{print $2}')"
+if [[ "$INSTALLED" != "$NEW_VER" ]]; then
+  echo "error: runuz on PATH reports $INSTALLED, expected $NEW_VER ($(command -v runuz))" >&2
+  exit 1
+fi
 
 # Verify no uncommitted changes aside from version bump
 if ! git diff --quiet -- "${VERSIONED_FILES[@]}" Cargo.lock; then

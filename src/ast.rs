@@ -23,7 +23,9 @@ pub(crate) fn detect_language(path: &Path) -> Option<LangSpec> {
     if matches!(base, "Rakefile" | "Gemfile" | "Guardfile" | "Podfile" | "Vagrantfile" | "Fastfile") {
         return Some(LangSpec::Ruby);
     }
-    let ext = path.extension().and_then(|s| s.to_str())?.to_ascii_lowercase();
+    let Some(ext) = path.extension().and_then(|s| s.to_str()).map(str::to_ascii_lowercase) else {
+        return from_shebang(path);
+    };
     match ext.as_str() {
         "rs" => Some(LangSpec::Rust),
         "py" | "pyi" => Some(LangSpec::Python),
@@ -38,6 +40,28 @@ pub(crate) fn detect_language(path: &Path) -> Option<LangSpec> {
         "java" => Some(LangSpec::Java),
         "rb" | "rake" | "gemspec" | "ru" => Some(LangSpec::Ruby),
         "zig" => Some(LangSpec::Zig),
+        "sh" | "bash" => Some(LangSpec::Bash),
+        _ => None,
+    }
+}
+
+fn from_shebang(path: &Path) -> Option<LangSpec> {
+    use std::io::Read;
+    let mut head = [0u8; 128];
+    let n = std::fs::File::open(path).ok()?.read(&mut head).ok()?;
+    let first = std::str::from_utf8(&head[..n]).ok()?.lines().next()?;
+    let interp = first.strip_prefix("#!")?;
+    let words: Vec<&str> = interp.split_whitespace().collect();
+    let prog = match words.as_slice() {
+        [env, name, ..] if env.ends_with("/env") => name.trim_start_matches("-S"),
+        [bin, ..] => bin.rsplit('/').next().unwrap_or(bin),
+        [] => return None,
+    };
+    match prog {
+        "sh" | "bash" | "dash" | "ksh" => Some(LangSpec::Bash),
+        p if p.starts_with("python") => Some(LangSpec::Python),
+        p if p.starts_with("ruby") => Some(LangSpec::Ruby),
+        "node" | "nodejs" => Some(LangSpec::JavaScript),
         _ => None,
     }
 }
@@ -57,6 +81,7 @@ pub(crate) enum LangSpec {
     Java,
     Ruby,
     Zig,
+    Bash,
 }
 
 impl LangSpec {
@@ -75,6 +100,7 @@ impl LangSpec {
             LangSpec::Java       => tree_sitter_java::LANGUAGE.into(),
             LangSpec::Ruby       => tree_sitter_ruby::LANGUAGE.into(),
             LangSpec::Zig        => tree_sitter_zig::LANGUAGE.into(),
+            LangSpec::Bash       => tree_sitter_bash::LANGUAGE.into(),
         }
     }
 
@@ -93,6 +119,7 @@ impl LangSpec {
             LangSpec::Java       => "java",
             LangSpec::Ruby       => "ruby",
             LangSpec::Zig        => "zig",
+            LangSpec::Bash       => "bash",
         }
     }
 
@@ -113,7 +140,7 @@ impl LangSpec {
         &[
             LangSpec::Rust, LangSpec::Python, LangSpec::Go, LangSpec::JavaScript, LangSpec::TypeScript,
             LangSpec::Tsx, LangSpec::Xml, LangSpec::Html, LangSpec::C, LangSpec::Cpp, LangSpec::Java,
-            LangSpec::Ruby, LangSpec::Zig,
+            LangSpec::Ruby, LangSpec::Zig, LangSpec::Bash,
         ]
     }
 }
@@ -288,7 +315,9 @@ fn leading_start(node: Node, source: &str, lang: LangSpec) -> usize {
                 "block_comment" => text.starts_with("/**") && !text.starts_with("/***") && text != "/**/",
                 _ => false,
             },
-            LangSpec::Go | LangSpec::C | LangSpec::Cpp | LangSpec::Ruby => sib.kind() == "comment" && adjacent,
+            LangSpec::Go | LangSpec::C | LangSpec::Cpp | LangSpec::Ruby | LangSpec::Bash => {
+                sib.kind() == "comment" && adjacent && !text.starts_with("#!")
+            }
             LangSpec::Java => matches!(sib.kind(), "block_comment") && text.starts_with("/**") && adjacent,
             LangSpec::Zig => sib.kind() == "comment" && text.starts_with("///") && adjacent,
             l if l.is_js_family() => match sib.kind() {
@@ -504,6 +533,8 @@ fn is_import_like(node: Node, source: &str, lang: LangSpec) -> bool {
                 && node.child_by_field_name("method")
                     .is_some_and(|m| matches!(&source[m.byte_range()], "require" | "require_relative" | "load"))
         }
+        (LangSpec::Bash, "command") => node.child_by_field_name("name")
+            .is_some_and(|n| matches!(&source[n.byte_range()], "source" | ".")),
         (LangSpec::Zig, "variable_declaration") => {
             let text = &source[node.byte_range()];
             let Some((_, value)) = text.split_once('=') else { return false };
@@ -893,6 +924,33 @@ mod tests {
         assert_eq!(text_of(src, LangSpec::Zig, "Point.len.when.otherwise"), "else { return 2; }");
         assert_eq!(text_of(src, LangSpec::Zig, "len works"), "test \"len works\" { try std.testing.expect(true); }");
         assert_eq!(resolve_path(src, LangSpec::Zig, "Point").unwrap().kind, SymbolKind::Class);
+    }
+
+    #[test]
+    fn bash_functions_variables_and_walks() {
+        let src = "#!/usr/bin/env bash\nset -e\nsource ./lib.sh\n. ./more.sh\n\nNAME=\"runuz\"\nexport OUT=/tmp\n\n# Builds it.\nbuild() {\n  if [ -z \"$1\" ]; then echo none; elif [ \"$1\" = x ]; then echo x; else echo \"$NAME\"; fi\n  for f in *.rs; do echo \"$f\"; done\n}\n\nfunction deploy {\n  build \"$NAME\"\n}\n";
+        assert_eq!(names(src, LangSpec::Bash), vec!["NAME", "OUT", "build", "deploy"]);
+        assert!(text_of(src, LangSpec::Bash, "build").starts_with("# Builds it.\nbuild() {"));
+        assert_eq!(text_of(src, LangSpec::Bash, "build.when.otherwise#2"), "else echo \"$NAME\";");
+        assert_eq!(text_of(src, LangSpec::Bash, "build.loop"), "for f in *.rs; do echo \"$f\"; done");
+        assert_eq!(text_of(src, LangSpec::Bash, "imports"), "source ./lib.sh\n. ./more.sh");
+    }
+
+    #[test]
+    fn shebangs_name_extensionless_scripts() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, head, lang) in [
+            ("install", "#!/usr/bin/env bash\n", LangSpec::Bash),
+            ("run", "#!/bin/sh\n", LangSpec::Bash),
+            ("tool", "#!/usr/bin/env python3\n", LangSpec::Python),
+            ("task", "#!/usr/bin/env ruby\n", LangSpec::Ruby),
+        ] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, head).unwrap();
+            assert_eq!(detect_language(&p), Some(lang), "{name}");
+        }
+        std::fs::write(dir.path().join("notes"), "plain text\n").unwrap();
+        assert_eq!(detect_language(&dir.path().join("notes")), None);
     }
 
     #[test]

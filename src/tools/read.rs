@@ -14,7 +14,7 @@ use crate::layout::{numbered, LineIndex};
 use crate::tools::{pattern, slots};
 use crate::tools::text as text_scope;
 
-const MAX_DEPTH: usize = 8;
+const SUGGEST_DEPTH: usize = 8;
 const STUDY_PREAMBLE_LINES: usize = 30;
 
 fn skip_dirs() -> HashSet<&'static str> {
@@ -187,7 +187,7 @@ fn find_named(root: &Path, name: &str) -> Vec<PathBuf> {
             let path = entry.path();
             let Ok(ft) = entry.file_type() else { continue };
             if ft.is_dir() {
-                if depth < MAX_DEPTH && !skip.contains(file_name.as_str()) && !file_name.starts_with('.') {
+                if depth < SUGGEST_DEPTH && !skip.contains(file_name.as_str()) && !file_name.starts_with('.') {
                     stack.push((path.clone(), depth + 1));
                 }
                 if file_name == name {
@@ -309,13 +309,11 @@ fn expand_glob(pattern: &str) -> Vec<PathBuf> {
 
     fn walk(
         dir: &Path,
-        depth: usize,
         base_dir: &Path,
         segs: &[String],
         skip: &HashSet<&'static str>,
         results: &mut Vec<(PathBuf, SystemTime)>,
     ) {
-        if depth > MAX_DEPTH { return; }
         let entries = match fs::read_dir(dir) { Ok(e) => e, Err(_) => return };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -323,7 +321,7 @@ fn expand_glob(pattern: &str) -> Vec<PathBuf> {
             let ft = match entry.file_type() { Ok(t) => t, Err(_) => continue };
             if ft.is_dir() {
                 if skip.contains(name.as_str()) || name.starts_with('.') { continue; }
-                walk(&path, depth + 1, base_dir, segs, skip, results);
+                walk(&path, base_dir, segs, skip, results);
             } else if ft.is_file() {
                 let rel = path.strip_prefix(base_dir).unwrap_or(&path);
                 let rel_segs: Vec<String> = rel
@@ -340,7 +338,7 @@ fn expand_glob(pattern: &str) -> Vec<PathBuf> {
         }
     }
 
-    walk(&base_dir, 0, &base_dir, &segs, &skip, &mut results);
+    walk(&base_dir, &base_dir, &segs, &skip, &mut results);
     results.sort_by_key(|r| std::cmp::Reverse(r.1));
     results.into_iter().map(|(p, _)| p).collect()
 }

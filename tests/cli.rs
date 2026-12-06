@@ -884,3 +884,29 @@ fn rename_across_a_zig_tree() {
     assert!(stdout.starts_with("Renamed 'PortMapping' to 'PortMap' (2 occurrence(s) across 2 files)"), "{stdout}");
     assert_eq!(std::fs::read_to_string(dir.path().join("src/net.zig")).unwrap(), "const contract = @import(\"contract\");\npub fn ports(p: []const contract.PortMap) void { _ = p; }\n");
 }
+
+#[test]
+fn closed_pipe_is_not_a_crash() {
+    use std::io::Read;
+    let home = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_runuz"))
+        .arg("--help")
+        .env("HOME", home.path())
+        .env("CARGO_HOME", home.path().join("cargo"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = [0u8; 8];
+    child.stdout.take().unwrap().read_exact(&mut first).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_ne!(out.status.code(), Some(101), "panicked: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"));
+}
+
+#[test]
+fn search_is_read() {
+    let f = tmp_file("fn alpha() {}\n", "rs");
+    let (ok, stdout, _) = runuz(&["search", "--file-path", f.path().to_str().unwrap(), "--query", "alph"]);
+    assert!(ok && stdout.contains("fn alpha L1-L1"), "{stdout}");
+}

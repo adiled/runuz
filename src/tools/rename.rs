@@ -18,6 +18,8 @@ const IDENT_KINDS: &[&str] = &[
     "shorthand_field_identifier",
     "constant",
     "namespace_identifier",
+    "variable_name",
+    "word",
 ];
 
 const FUNCTION_LIKE: &[&str] = &[
@@ -74,6 +76,10 @@ impl Link {
 }
 
 pub(crate) fn valid_identifier(name: &str, lang: LangSpec) -> bool {
+    if lang == LangSpec::Bash {
+        return !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit() || c == '-')
+            && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ':' | '.'));
+    }
     let body = if lang == LangSpec::Ruby { name.trim_end_matches(['?', '!', '=']) } else { name };
     let mut chars = body.chars();
     match chars.next() {
@@ -144,6 +150,11 @@ fn position(node: Node, source: &str, lang: LangSpec) -> Position {
         _ => {}
     }
     let Some(parent) = node.parent() else { return Position::Plain };
+    if node.kind() == "word" {
+        let names_something = parent.kind() == "command_name"
+            || (parent.kind() == "function_definition" && field_of(node) == Some("name"));
+        return if lang == LangSpec::Bash && names_something { Position::Plain } else { Position::Foreign };
+    }
     let field = field_of(node);
     let member = |obj_field: &str| Position::Member(object_text(parent, obj_field, source));
     match (lang, parent.kind(), field) {
@@ -328,7 +339,7 @@ fn changes_for(file: &FileCtx, leaf: &str, new_name: &str, mode: &Mode, link: &L
             },
             (Mode::Local { scope, .. }, Position::Plain) => {
                 let inside = node.start_byte() >= scope.0 && node.end_byte() <= scope.1;
-                (inside && node.kind() == "identifier").then(|| new_name.to_string())
+                (inside && matches!(node.kind(), "identifier" | "variable_name")).then(|| new_name.to_string())
             }
             _ => None,
         };
@@ -547,7 +558,7 @@ fn link_for(file: &FileCtx, leaf: &str, owners: &[String], def_paths: &[&Path]) 
     let mentions = word(leaf) || owners.iter().any(|o| word(o));
     let same_package = match file.lang {
         LangSpec::Go | LangSpec::Java => def_paths.iter().any(|d| d.parent() == file.path.parent()),
-        LangSpec::C | LangSpec::Cpp | LangSpec::Ruby => true,
+        LangSpec::C | LangSpec::Cpp | LangSpec::Ruby | LangSpec::Bash => true,
         _ => false,
     };
     let mut namespaces = HashSet::new();
@@ -784,6 +795,19 @@ mod tests {
         assert_eq!(
             rename(src, LangSpec::Zig, "Point", "Vec2").unwrap(),
             "const Vec2 = struct {\n    x: i32,\n    pub fn len(self: Vec2) i32 { return self.x; }\n};\nfn use() void { const p = Vec2{ .x = 1 }; _ = p.len(); }\n"
+        );
+    }
+
+    #[test]
+    fn bash_functions_and_locals() {
+        let src = "build() {\n  local out=\"$1\"\n  echo build \"$out\"\n}\ndeploy() { build x; out=2; }\n";
+        assert_eq!(
+            rename(src, LangSpec::Bash, "build", "make_it").unwrap(),
+            "make_it() {\n  local out=\"$1\"\n  echo build \"$out\"\n}\ndeploy() { make_it x; out=2; }\n"
+        );
+        assert_eq!(
+            rename(src, LangSpec::Bash, "build.out", "dest").unwrap(),
+            "build() {\n  local dest=\"$1\"\n  echo build \"$dest\"\n}\ndeploy() { build x; out=2; }\n"
         );
     }
 

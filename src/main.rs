@@ -4,6 +4,9 @@ use anyhow::Result;
 use std::process::ExitCode;
 
 fn main() -> Result<ExitCode> {
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(run())
 }

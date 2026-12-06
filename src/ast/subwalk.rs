@@ -34,7 +34,7 @@ pub(crate) fn resolve_subpath<'tree>(
             let at = if walked.is_empty() { "the symbol".to_string() } else { walked.join(".") };
             match seg.alias.as_str() {
                 "body" if seg.occurrence > 1 => "body has no #N; reach alternate branches with otherwise#N".to_string(),
-                "try" if matches!(lang, LangSpec::Rust | LangSpec::Zig | LangSpec::C) => format!("try is not addressable in {}; it has no block construct", lang.name()),
+                "try" if matches!(lang, LangSpec::Rust | LangSpec::Zig | LangSpec::C | LangSpec::Bash) => format!("try is not addressable in {}; it has no block construct", lang.name()),
                 _ => format!("no {label} under {at} ({})", node.kind()),
             }
         })?;
@@ -89,7 +89,7 @@ fn alternatives<'tree>(node: Node<'tree>) -> Vec<Node<'tree>> {
         return out;
     }
     let catch_types: HashSet<&'static str> = [
-        "catch_clause", "except_clause", "except_group_clause", "else_clause",
+        "catch_clause", "except_clause", "except_group_clause", "elif_clause", "else_clause",
         "finally_clause", "rescue", "ensure", "catch_block", "catch", "handler",
     ].into_iter().collect();
     let mut c = node.walk();
@@ -133,6 +133,7 @@ fn block_types(lang: LangSpec) -> HashSet<&'static str> {
         LangSpec::Java => ["block", "class_body", "constructor_body", "interface_body", "enum_body"].into_iter().collect(),
         LangSpec::Ruby => ["body_statement", "then", "do", "block_body"].into_iter().collect(),
         LangSpec::Zig => ["block", "block_expression", "struct_declaration"].into_iter().collect(),
+        LangSpec::Bash => ["compound_statement", "do_group"].into_iter().collect(),
     }
 }
 
@@ -183,6 +184,9 @@ fn alias_types(alias: &str, lang: LangSpec) -> Option<HashSet<&'static str>> {
         ("call", LangSpec::C | LangSpec::Cpp | LangSpec::Zig) => &["call_expression"],
         ("call", LangSpec::Java) => &["method_invocation", "object_creation_expression"],
         ("call", LangSpec::Ruby) => &["call"],
+        ("when", LangSpec::Bash) => &["if_statement"],
+        ("loop", LangSpec::Bash) => &["for_statement", "c_style_for_statement", "while_statement", "select_statement"],
+        ("call", LangSpec::Bash) => &["command"],
         ("try", _) => return None,
 
         _ => return None,

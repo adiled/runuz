@@ -121,7 +121,7 @@ impl Args {
         }
 
         let cmd = match sub.as_str() {
-            "read" => Command::Read(read_args(&pairs)?),
+            "read" | "search" => Command::Read(read_args(&pairs)?),
             "create" => Command::Create(create_args(&pairs)?),
             "replace" => Command::Replace(replace_args(&pairs)?),
             "insert_before" => Command::Insert(insert_args(&pairs, "before")?),
@@ -130,7 +130,7 @@ impl Args {
             "rename" => Command::Rename(rename_args(&pairs)?),
             "rewrite" => Command::Rewrite(rewrite_args(&pairs)?),
             "tools" => Command::Tools,
-            other => bail!("unknown subcommand {other:?} - use read, create, replace, insert_before, insert_after, delete, rename, rewrite, or tools"),
+            other => bail!("unknown subcommand {other:?} - use read (or search), create, replace, insert_before, insert_after, delete, rename, rewrite, or tools"),
         };
         Ok(Args { cmd, json })
     }
@@ -256,20 +256,32 @@ fn rename_args(pairs: &[(String, String)]) -> Result<RenameArgs> {
 }
 
 fn help() {
-    println!(r#"runuz - the standalone filesystem CLI
+    println!(r#"runuz - read, search and edit files by their structure
 
-USAGE:
-  runuz read --file-path <path> [--symbol ADDR | --query Q | --pattern RE]
-  runuz read --file-path <path> --match PAT [--symbol ADDR] [--where 'A~RE']
+SEARCH AND READ (never writes; `search` is the same command as `read`):
+  runuz read --file-path <path>               outline a file, inventory a dir
+  runuz read --file-path <path> --symbol ADDR one unit, numbered by line
+  runuz read --file-path <path> --query Q     symbols and config keys by name
+  runuz read --file-path <path> --pattern RE  grep content, tagged with its symbol
+  runuz read --file-path <path> --match PAT   find code by structure
+             [--symbol ADDR] [--where 'A~RE']
+
+EDIT ONE FILE:
   runuz create  --file-path <path> --new-source T
   runuz replace --file-path <path> [--symbol ADDR | --symbols A,B] --new-source T
   runuz insert_before --file-path <path> --symbol ADDR --new-source T
   runuz insert_after  --file-path <path> --symbol ADDR --new-source T
   runuz delete --file-path <path> (--symbol ADDR | --symbols A,B)
-  runuz rename --file-path <path> --symbol NAME --new-name Y
+
+REFACTOR A FILE, DIRECTORY OR GLOB:
+  runuz rename  --file-path <path> --symbol NAME --new-name Y
   runuz rewrite --file-path <path> --match PAT --new-source TPL
                 [--symbol ADDR] [--where 'A~RE']...
-  runuz tools [--json]                      (advertised tool surface)
+
+  runuz tools [--json]                        (advertised tool surface)
+
+<path> is a file, a directory or a glob ('src/**/*.rs') for read, rename
+and rewrite; a single file for the other edits.
 
 --symbol addresses ANY unit of ANY file, one grammar:
 
@@ -288,8 +300,7 @@ $$$ARGS any run of siblings, $_ one node unbound; a name used twice
 must match the same text. --new-source on rewrite is a template using
 the same names. --where 'A~regex' (or 'A!~regex') keeps matches whose
 capture fits; repeat it to add more. --symbol keeps only matches inside
-that unit. rename and rewrite take a directory or glob and change every
-file at once, or none.
+that unit. rename and rewrite change every file at once, or none.
 
 An address that matches several places fails and lists them; pin one
 with #N ('token foo#2'). Named units carry their attached decorators,

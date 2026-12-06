@@ -17,6 +17,7 @@ pub(crate) fn symbol_query(lang: LangSpec) -> &'static str {
         LangSpec::Java       => JAVA_QUERY,
         LangSpec::Ruby       => RUBY_QUERY,
         LangSpec::Zig        => zig_query(),
+        LangSpec::Bash       => BASH_QUERY,
     }
 }
 
@@ -443,6 +444,20 @@ const RUBY_QUERY: &str = r#"
 
 (assignment
   left: (constant) @const.name) @const.def
+"#;
+
+const BASH_QUERY: &str = r#"
+(function_definition
+  name: (word) @fn.name) @fn.def
+
+(program
+  (variable_assignment
+    name: (variable_name) @var.name) @var.def)
+
+(program
+  (declaration_command
+    (variable_assignment
+      name: (variable_name) @var.name)) @var.def)
 "#;
 
 fn zig_query() -> &'static str {

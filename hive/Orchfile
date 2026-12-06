@@ -1,3 +1,0 @@
-SERVICE runuz
-RUN ${HOME}/.local/bin/runuz-hive
-RESTART always
