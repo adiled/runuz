@@ -38,6 +38,8 @@ with orchd. See [`hive/README.md`](hive/README.md).
 - [x] JavaScript (`js`, `jsx`, `mjs`, `cjs`)
 - [x] TypeScript (`ts`)
 - [x] TSX (`tsx`)
+- [x] HTML (`html`, `htm`, `xhtml`)
+- [x] XML (`xml`, `svg`, `xsl`)
 - [x] Structured files (`json`, `yaml`, `toml`, `env`)
 - [x] All text files
 

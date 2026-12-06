@@ -10,6 +10,7 @@ fn call_query(lang: LangSpec) -> &'static str {
         LangSpec::JavaScript => JS_CALLS,
         LangSpec::TypeScript => JS_CALLS,
         LangSpec::Tsx        => JS_CALLS,
+        LangSpec::Xml | LangSpec::Html => "",
     }
 }
 

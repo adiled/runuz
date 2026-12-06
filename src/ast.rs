@@ -23,6 +23,8 @@ pub(crate) fn detect_language(path: &Path) -> Option<LangSpec> {
         "js" | "jsx" | "mjs" | "cjs" => Some(LangSpec::JavaScript),
         "ts" => Some(LangSpec::TypeScript),
         "tsx" => Some(LangSpec::Tsx),
+        "xml" | "svg" | "xsl" => Some(LangSpec::Xml),
+        "html" | "htm" | "xhtml" => Some(LangSpec::Html),
         _ => None,
     }
 }
@@ -35,6 +37,8 @@ pub(crate) enum LangSpec {
     JavaScript,
     TypeScript,
     Tsx,
+    Xml,
+    Html,
 }
 
 impl LangSpec {
@@ -46,6 +50,8 @@ impl LangSpec {
             LangSpec::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
             LangSpec::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             LangSpec::Tsx        => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            LangSpec::Xml         => tree_sitter_xml::LANGUAGE_XML.into(),
+            LangSpec::Html        => tree_sitter_html::LANGUAGE.into(),
         }
     }
 
@@ -57,6 +63,8 @@ impl LangSpec {
             LangSpec::JavaScript => "javascript",
             LangSpec::TypeScript => "typescript",
             LangSpec::Tsx        => "tsx",
+            LangSpec::Xml         => "xml",
+            LangSpec::Html        => "html",
         }
     }
 }

@@ -21,6 +21,7 @@ pub(crate) enum SymbolKind {
     Module,
     Imports,
     Field,
+    Element,
     Other,
 }
 
@@ -38,6 +39,7 @@ impl SymbolKind {
             "mod" | "module" | "namespace" => SymbolKind::Module,
             "imports" => SymbolKind::Imports,
             "field" => SymbolKind::Field,
+            "element" => SymbolKind::Element,
             _ => SymbolKind::Other,
         }
     }
@@ -55,6 +57,7 @@ impl SymbolKind {
             SymbolKind::Module   => "mod",
             SymbolKind::Imports  => "imports",
             SymbolKind::Field    => "field",
+            SymbolKind::Element  => "element",
             SymbolKind::Other    => "?",
         }
     }

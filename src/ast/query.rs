@@ -8,6 +8,8 @@ pub(crate) fn symbol_query(lang: LangSpec) -> &'static str {
         LangSpec::JavaScript => JS_QUERY,
         LangSpec::TypeScript => TS_QUERY,
         LangSpec::Tsx        => TS_QUERY,
+        LangSpec::Xml        => XML_QUERY,
+        LangSpec::Html       => HTML_QUERY,
     }
 }
 
@@ -131,4 +133,32 @@ const TS_QUERY: &str = r#"
 
 (generator_function_declaration
   name: (identifier) @fn.name) @fn.def
+"#;
+
+const XML_QUERY: &str = r#"
+(element
+  (STag
+    (Name) @element.name)) @element.def
+
+(element
+  (EmptyElemTag
+    (Name) @element.name)) @element.def
+"#;
+
+const HTML_QUERY: &str = r#"
+(element
+  (start_tag
+    (tag_name) @element.name)) @element.def
+
+(element
+  (self_closing_tag
+    (tag_name) @element.name)) @element.def
+
+(script_element
+  (start_tag
+    (tag_name) @element.name)) @element.def
+
+(style_element
+  (start_tag
+    (tag_name) @element.name)) @element.def
 "#;

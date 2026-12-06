@@ -108,6 +108,7 @@ fn block_types(lang: LangSpec) -> HashSet<&'static str> {
         LangSpec::Go     => ["block"].into_iter().collect(),
         LangSpec::JavaScript | LangSpec::TypeScript | LangSpec::Tsx =>
             ["statement_block", "class_body"].into_iter().collect(),
+        LangSpec::Xml | LangSpec::Html => HashSet::new(),
     }
 }
 
