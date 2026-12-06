@@ -10,6 +10,13 @@ fn call_query(lang: LangSpec) -> &'static str {
         LangSpec::JavaScript => JS_CALLS,
         LangSpec::TypeScript => JS_CALLS,
         LangSpec::Tsx        => JS_CALLS,
+        LangSpec::Xml | LangSpec::Html => "",
+        LangSpec::C          => C_CALLS,
+        LangSpec::Cpp        => CPP_CALLS,
+        LangSpec::Java       => JAVA_CALLS,
+        LangSpec::Ruby       => RUBY_CALLS,
+        LangSpec::Zig        => ZIG_CALLS,
+        LangSpec::Bash       => BASH_CALLS,
     }
 }
 
@@ -53,6 +60,60 @@ const JS_CALLS: &str = r#"
     property: (property_identifier) @call.name))
 "#;
 
+const C_CALLS: &str = r#"
+(call_expression
+  function: (identifier) @call.name)
+
+(call_expression
+  function: (field_expression
+    field: (field_identifier) @call.name))
+"#;
+
+const CPP_CALLS: &str = r#"
+(call_expression
+  function: (identifier) @call.name)
+
+(call_expression
+  function: (field_expression
+    field: (field_identifier) @call.name))
+
+(call_expression
+  function: (qualified_identifier
+    name: (identifier) @call.name))
+
+(call_expression
+  function: (template_function
+    name: (identifier) @call.name))
+"#;
+
+const JAVA_CALLS: &str = r#"
+(method_invocation
+  name: (identifier) @call.name)
+
+(object_creation_expression
+  type: (type_identifier) @call.name)
+"#;
+
+const RUBY_CALLS: &str = r#"
+(call
+  method: (identifier) @call.name)
+"#;
+
+const ZIG_CALLS: &str = r#"
+(call_expression
+  function: (identifier) @call.name)
+
+(call_expression
+  function: (field_expression
+    member: (identifier) @call.name))
+"#;
+
+const BASH_CALLS: &str = r#"
+(command
+  name: (command_name
+    (word) @call.name))
+"#;
+
 const NOISE: &[&str] = &[
     "into", "from", "new", "default", "Some", "None", "Ok", "Err",
     "unwrap", "expect", "unwrap_or", "unwrap_or_else", "ok_or_else", "map", "map_or",
@@ -70,6 +131,11 @@ const NOISE: &[&str] = &[
     "set", "tuple", "super", "open", "isinstance", "hasattr", "getattr",
     "setattr", "append", "cap", "copy", "delete", "len", "make", "panic",
     "recover", "string", "byte", "rune", "float64",
+    "printf", "fprintf", "sprintf", "snprintf", "malloc", "free", "memcpy", "memset", "strlen",
+    "puts", "each", "require", "require_relative", "raise", "attr_reader", "attr_accessor",
+    "size", "add", "put", "equals", "hashCode", "toString", "valueOf", "deinit", "init",
+    "echo", "printf", "cd", "set", "test", "exit", "return", "local", "export", "shift", "read",
+    "grep", "sed", "awk", "cat", "mkdir", "rm", "cp", "mv", "ls", "true", "false",
 ];
 
 pub(crate) fn call_sites(source: &str, lang: LangSpec) -> Vec<(usize, String)> {
@@ -95,13 +161,11 @@ pub(crate) fn call_sites(source: &str, lang: LangSpec) -> Vec<(usize, String)> {
     let mut out: Vec<(usize, String)> = Vec::new();
     while let Some(m) = matches.next() {
         for cap in m.captures {
-            if capture_names[cap.index as usize] == "call.name" {
-                if let Ok(text) = cap.node.utf8_text(source.as_bytes()) {
-                    if !NOISE.contains(&text) {
+            if capture_names[cap.index as usize] == "call.name"
+                && let Ok(text) = cap.node.utf8_text(source.as_bytes())
+                    && !NOISE.contains(&text) {
                         out.push((cap.node.start_byte(), text.to_string()));
                     }
-                }
-            }
         }
     }
     out
@@ -129,17 +193,25 @@ pub(crate) fn callees_per_symbol(
                 };
             }
         }
-        if let Some(i) = best {
-            if !out[i].contains(name) {
+        if let Some(i) = best
+            && !out[i].contains(name) {
                 out[i].push(name.clone());
             }
-        }
     }
     out
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_call_query_compiles() {
+        for &lang in LangSpec::all() {
+            if let Err(e) = Query::new(&lang.tree_sitter_language(), call_query(lang)) {
+                panic!("{} call query: {e}", lang.name());
+            }
+        }
+    }
+
     use super::*;
     use crate::ast;
 

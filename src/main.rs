@@ -4,6 +4,9 @@ use anyhow::Result;
 use std::process::ExitCode;
 
 fn main() -> Result<ExitCode> {
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(run())
 }
@@ -19,6 +22,8 @@ async fn run() -> Result<ExitCode> {
                 "symbol": c.symbol,
                 "query": c.query,
                 "pattern": c.pattern,
+                "match": c.matcher,
+                "where": if c.wheres.is_empty() { None } else { Some(c.wheres.join("\n")) },
             })).await;
             if res.is_error { had_error = true; }
             print_result(&res, json);
@@ -69,6 +74,18 @@ async fn run() -> Result<ExitCode> {
                 "operation": "rename",
                 "symbol": c.symbol,
                 "new_name": c.new_name,
+            })).await;
+            if res.is_error { had_error = true; }
+            print_result(&res, json);
+        }
+        cli::Command::Rewrite(c) => {
+            let res = runuz::tools::code(serde_json::json!({
+                "file_path": c.file_path,
+                "operation": "rewrite",
+                "match": c.matcher,
+                "new_source": c.new_source,
+                "symbol": c.symbol,
+                "where": if c.wheres.is_empty() { None } else { Some(c.wheres.join("\n")) },
             })).await;
             if res.is_error { had_error = true; }
             print_result(&res, json);

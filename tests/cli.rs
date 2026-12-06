@@ -62,7 +62,39 @@ fn read_query_fuzzy() {
 fn read_missing_file_errors() {
     let (ok, _, stderr) = runuz(&["read", "--file-path", "/nonexistent/file.rs"]);
     assert!(!ok, "read missing file should fail");
-    assert!(stderr.contains("No files resolved") || stderr.contains("not found"), "should mention missing: {stderr}");
+    assert!(stderr.contains("No file or directory at '/nonexistent/file.rs'"), "should mention missing: {stderr}");
+    assert!(stderr.contains("Nothing along that path exists"), "{stderr}");
+}
+
+#[test]
+fn read_missing_file_points_at_the_real_one() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("ids/src")).unwrap();
+    std::fs::write(dir.path().join("ids/src/lib.rs"), "fn a() {}\n").unwrap();
+    let wrong = dir.path().join("hives/rust/ids/src/lib.rs");
+    let (ok, _, stderr) = runuz(&["read", "--file-path", wrong.to_str().unwrap()]);
+    assert!(!ok);
+    assert!(stderr.contains("holds: ids/"), "{stderr}");
+    assert!(stderr.contains("ids/src/lib.rs"), "{stderr}");
+}
+
+#[test]
+fn read_symbol_is_numbered_with_its_container() {
+    let f = tmp_file("struct S;\nimpl S {\n    fn a(&self) {\n        b();\n    }\n}\n", "rs");
+    let (ok, stdout, stderr) = runuz(&["read", "--file-path", f.path().to_str().unwrap(), "--symbol", "S.a"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("within: impl S L2-L6"), "{stdout}");
+    assert!(stdout.contains("3 |     fn a(&self) {\n4 |         b();\n5 |     }\n"), "{stdout}");
+}
+
+#[test]
+fn read_config_has_an_outline_and_query() {
+    let f = tmp_file("[package]\nname = \"x\"\n\n[dependencies]\nserde = { version = \"1\" }\n", "toml");
+    let (ok, stdout, _) = runuz(&["read", "--file-path", f.path().to_str().unwrap()]);
+    assert!(ok);
+    assert!(stdout.contains("table [package] L1-L3\n  key name L2\ntable [dependencies] L4-L5\n  key serde L5\n    key version L5\n"), "{stdout}");
+    let (ok, stdout, _) = runuz(&["read", "--file-path", f.path().to_str().unwrap(), "--query", "version"]);
+    assert!(ok && stdout.contains("key dependencies.serde.version L5"), "{stdout}");
 }
 
 #[test]
@@ -171,10 +203,7 @@ fn replace_multi_symbols() {
     let (ok, stdout, _) = runuz(&["replace", "--file-path", f.path().to_str().unwrap(), "--symbols", "alpha,beta", "--new-source", "fn combined() -> u32 { 99 }"]);
     assert!(ok, "multi replace should succeed: {stdout}");
     let content = std::fs::read_to_string(f.path()).unwrap();
-    assert!(content.contains("combined"), "should have combined: {content}");
-    assert!(!content.contains("fn alpha"), "alpha gone: {content}");
-    assert!(!content.contains("fn beta"), "beta gone: {content}");
-    assert!(content.contains("fn gamma"), "gamma kept: {content}");
+    assert_eq!(content, "fn combined() -> u32 { 99 }\nfn gamma() -> u32 { 3 }\n");
 }
 
 #[test]
@@ -501,14 +530,14 @@ fn empty_file_read() {
 #[test]
 fn whitespace_only_file() {
     let f = tmp_file("   \n\n   \n", "txt");
-    let (ok, stdout, _) = runuz(&["read", "--file-path", f.path().to_str().unwrap()]);
+    let (ok, _stdout, _) = runuz(&["read", "--file-path", f.path().to_str().unwrap()]);
     assert!(ok, "read whitespace file should succeed");
 }
 
 #[test]
 fn file_with_bom() {
     let f = tmp_file("\u{feff}fn alpha() {}\n", "rs");
-    let (ok, stdout, _) = runuz(&["read", "--file-path", f.path().to_str().unwrap()]);
+    let (ok, _stdout, _) = runuz(&["read", "--file-path", f.path().to_str().unwrap()]);
     assert!(ok, "read BOM file should succeed");
 }
 
@@ -707,4 +736,177 @@ fn help_installs_man_page() {
     let page = cargo_home.join("share/man/man1/runuz.1");
     let content = std::fs::read_to_string(&page).unwrap();
     assert!(content.contains(".TH RUNUZ 1"), "not a roff man page: {content}");
+}
+
+#[test]
+fn help_refreshes_a_stale_man_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let cargo_home = dir.path().join("cargo_home");
+    let page = cargo_home.join("share/man/man1/runuz.1");
+    std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+    std::fs::write(&page, "stale").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_runuz"))
+        .arg("--help")
+        .env("CARGO_HOME", &cargo_home)
+        .env("HOME", dir.path().join("home"))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(std::fs::read_to_string(&page).unwrap().contains(".TH RUNUZ 1"));
+}
+
+fn runuz_stdin(args: &[&str], input: &str) -> (bool, String, String) {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_runuz"))
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+#[test]
+fn new_source_dash_reads_stdin() {
+    let f = tmp_file("fn alpha() {}\n", "rs");
+    let body = "fn alpha() -> &'static str {\n    \"$HOME `quoted` \\\"x\\\"\"\n}";
+    let (ok, stdout, stderr) = runuz_stdin(&["replace", "--file-path", f.path().to_str().unwrap(), "--symbol", "alpha", "--new-source", "-"], body);
+    assert!(ok, "{stdout}{stderr}");
+    assert_eq!(std::fs::read_to_string(f.path()).unwrap(), format!("{body}\n"));
+}
+
+#[test]
+fn every_subcommand_rejects_unknown_flags() {
+    let f = tmp_file("fn alpha() {}\n", "rs");
+    let p = f.path().to_str().unwrap();
+    for args in [
+        vec!["create", "--file-path", "/tmp/x.rs", "--new-sorce", "x"],
+        vec!["rename", "--file-path", p, "--symbol", "alpha", "--newname", "b"],
+        vec!["read", "--file-path", p, "--symbl", "alpha"],
+    ] {
+        let (ok, _, stderr) = runuz(&args);
+        assert!(!ok && stderr.contains("unknown flag"), "{args:?}: {stderr}");
+    }
+    let (ok, _, stderr) = runuz(&["read", "--file-path", p, "--symbol", "alpha", "--query", "a"]);
+    assert!(!ok && stderr.contains("at most one"), "{stderr}");
+}
+
+#[test]
+fn writes_keep_mode_symlinks_and_neighbours() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let env = dir.path().join(".env");
+    std::fs::write(&env, "API_KEY=old\n").unwrap();
+    std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (ok, _, stderr) = runuz(&["replace", "--file-path", env.to_str().unwrap(), "--symbol", "slot API_KEY", "--new-source", "new"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(std::fs::read_to_string(&env).unwrap(), "API_KEY=new\n");
+    assert_eq!(std::fs::metadata(&env).unwrap().permissions().mode() & 0o777, 0o600);
+
+    let real = dir.path().join("real.toml");
+    let link = dir.path().join("link.toml");
+    std::fs::write(&real, "a = 1\n").unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let (ok, _, stderr) = runuz(&["replace", "--file-path", link.to_str().unwrap(), "--symbol", "slot a", "--new-source", "2"]);
+    assert!(ok, "{stderr}");
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read_to_string(&real).unwrap(), "a = 2\n");
+
+    std::fs::write(dir.path().join("foo.tmp"), "notes").unwrap();
+    let code = dir.path().join("foo.rs");
+    std::fs::write(&code, "fn a() {}\n").unwrap();
+    let (ok, _, stderr) = runuz(&["replace", "--file-path", code.to_str().unwrap(), "--symbol", "a", "--new-source", "fn a() { 1; }"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(std::fs::read_to_string(dir.path().join("foo.tmp")).unwrap(), "notes");
+}
+
+#[test]
+fn man_page_cargo_example_works() {
+    let f = tmp_file("[package]\nname = \"x\"\nversion = \"0.3.0\"\n\n[dependencies]\nserde = \"1\"\n", "toml");
+    let (ok, _, stderr) = runuz(&["replace", "--file-path", f.path().to_str().unwrap(), "--symbol", "slot package.version", "--new-source", "\"0.4.0\""]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(f.path()).unwrap(),
+        "[package]\nname = \"x\"\nversion = \"0.4.0\"\n\n[dependencies]\nserde = \"1\"\n"
+    );
+}
+
+#[test]
+fn read_match_lists_hits_with_captures() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.ts"), "function f() {\n  console.log(a, b);\n  console.warn(c);\n}\n").unwrap();
+    let (ok, stdout, stderr) = runuz(&["read", "--file-path", dir.path().to_str().unwrap(), "--match", "console.log($$$A)"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("[1 match(es) across 1 file(s)]"), "{stdout}");
+    assert!(stdout.contains("a.ts:2:3 [fn f]\tconsole.log(a, b)  {A=a, b}"), "{stdout}");
+}
+
+#[test]
+fn rewrite_changes_every_file_or_none() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.py"), "print(1)\nlog(2)\n").unwrap();
+    std::fs::write(dir.path().join("b.py"), "def f():\n    print(x, y)\n").unwrap();
+    let (ok, stdout, stderr) = runuz(&["rewrite", "--file-path", dir.path().to_str().unwrap(), "--match", "print($$$A)", "--new-source", "logger.info($$$A)"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.starts_with("Rewrote 2 match(es) across 2 file(s)"), "{stdout}");
+    assert_eq!(std::fs::read_to_string(dir.path().join("a.py")).unwrap(), "logger.info(1)\nlog(2)\n");
+    assert_eq!(std::fs::read_to_string(dir.path().join("b.py")).unwrap(), "def f():\n    logger.info(x, y)\n");
+    let (ok, _, stderr) = runuz(&["rewrite", "--file-path", dir.path().to_str().unwrap(), "--match", "logger.info($A)", "--new-source", "logger.info($A"]);
+    assert!(!ok && stderr.contains("rejected"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(dir.path().join("a.py")).unwrap(), "logger.info(1)\nlog(2)\n");
+}
+
+#[test]
+fn rewrite_respects_symbol_scope_and_where() {
+    let f = tmp_file("fn a() { f(1); f(2); }\nfn b() { f(3); }\n", "rs");
+    let p = f.path().to_str().unwrap();
+    let (ok, _, stderr) = runuz(&["rewrite", "--file-path", p, "--symbol", "a", "--match", "f($N)", "--new-source", "g($N)", "--where", "N~^2$"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(std::fs::read_to_string(f.path()).unwrap(), "fn a() { f(1); g(2); }\nfn b() { f(3); }\n");
+}
+
+#[test]
+fn rename_across_a_zig_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src/contract")).unwrap();
+    std::fs::write(dir.path().join("build.zig"), "pub fn build(b: *std.Build) void {\n    _ = b.addModule(\"contract\", .{ .root_source_file = b.path(\"src/contract/root.zig\") });\n}\n").unwrap();
+    std::fs::write(dir.path().join("src/contract/root.zig"), "pub const PortMapping = struct { host: u16 };\n").unwrap();
+    std::fs::write(dir.path().join("src/net.zig"), "const contract = @import(\"contract\");\npub fn ports(p: []const contract.PortMapping) void { _ = p; }\n").unwrap();
+    let (ok, stdout, stderr) = runuz(&["rename", "--file-path", dir.path().join("src").to_str().unwrap(), "--symbol", "PortMapping", "--new-name", "PortMap"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.starts_with("Renamed 'PortMapping' to 'PortMap' (2 occurrence(s) across 2 files)"), "{stdout}");
+    assert_eq!(std::fs::read_to_string(dir.path().join("src/net.zig")).unwrap(), "const contract = @import(\"contract\");\npub fn ports(p: []const contract.PortMap) void { _ = p; }\n");
+}
+
+#[test]
+fn closed_pipe_is_not_a_crash() {
+    use std::io::Read;
+    let home = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_runuz"))
+        .arg("--help")
+        .env("HOME", home.path())
+        .env("CARGO_HOME", home.path().join("cargo"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = [0u8; 8];
+    child.stdout.take().unwrap().read_exact(&mut first).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_ne!(out.status.code(), Some(101), "panicked: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"));
+}
+
+#[test]
+fn search_is_read() {
+    let f = tmp_file("fn alpha() {}\n", "rs");
+    let (ok, stdout, _) = runuz(&["search", "--file-path", f.path().to_str().unwrap(), "--query", "alph"]);
+    assert!(ok && stdout.contains("fn alpha L1-L1"), "{stdout}");
 }

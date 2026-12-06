@@ -1,6 +1,6 @@
-.TH RUNUZ 1 "October 2026" "runuz 0.3.0" "User Commands"
+.TH RUNUZ 1 "December 2026" "runuz 0.3.0" "User Commands"
 .SH NAME
-runuz \- standalone filesystem CLI: read, create, and surgically edit files by symbol and structure
+runuz \- read, search and edit files by their structure
 .SH SYNOPSIS
 .B runuz
 .I command
@@ -26,10 +26,8 @@ runuz \- standalone filesystem CLI: read, create, and surgically edit files by s
 .br
 .B runuz create \-\-file\-path
 .I path
-.RI [
 .B \-\-new\-source
 .I text
-.RI ]
 .br
 .B runuz replace \-\-file\-path
 .I path
@@ -68,12 +66,32 @@ runuz \- standalone filesystem CLI: read, create, and surgically edit files by s
 .B \-\-symbols
 .IR a,b ]
 .br
+.B runuz read \-\-file\-path
+.I path
+.B \-\-match
+.I pattern
+.RB [ \-\-symbol
+.IR addr ]
+.RB [ \-\-where
+.IR cond ]
+.br
 .B runuz rename \-\-file\-path
 .I path
 .B \-\-symbol
 .I name
 .B \-\-new\-name
 .IR name
+.br
+.B runuz rewrite \-\-file\-path
+.I path
+.B \-\-match
+.I pattern
+.B \-\-new\-source
+.I template
+.RB [ \-\-symbol
+.IR addr ]
+.RB [ \-\-where
+.IR cond ]...
 .br
 .B runuz tools
 .RI [
@@ -92,9 +110,13 @@ and
 .BR rename .
 .PP
 Code files are parsed with tree\-sitter.  Every write to a code file is
-re\-parsed before it is accepted; a result that does not parse is
-rejected and the file is left untouched.  Writes to text files validate
-structure where a format exists (JSON stays JSON).
+re\-parsed before it is accepted, and any syntax error the edit
+introduces, inside the new text or anywhere it pushes the parse,
+rejects the write and leaves the file untouched.  A file that already
+had syntax errors may still be edited as long as no new error touches
+the edited text.  Python blocks must be indented under the line that
+opens them.  Writes to JSON, TOML and YAML files are re\-parsed the same
+way.
 .PP
 Run
 .B runuz help
@@ -104,7 +126,9 @@ with no arguments for the short usage text.
 .SH COMMANDS
 .TP
 .B read
-Filesystem analysis: discover, study, and search.  Works on any file.
+Filesystem analysis: discover, study, and search.  Never writes.
+.B search
+is the same command.  Works on any file.
 .PP
 Output is determined by the file type:
 .RS 4
@@ -115,8 +139,15 @@ STRUCTURE\-ONLY symbol outline: kind, name, and line range per symbol
 .I \-> name, name
 suffix.
 .TP
-.B config / document
-Anchor outline (JSON keys, YAML/TOML/env names, markdown headings).
+.B prose
+Section outline with each section's paragraphs, items, code blocks,
+tables and sentences counted (markdown and plain text).
+.TP
+.B config
+Slot outline: JSON, TOML, YAML and env keys and markdown headings, nested
+by path, each with its line range.  These are the paths
+.B slot
+addresses.
 .TP
 .B extensionless
 Raw content.
@@ -126,23 +157,39 @@ At most one modifier:
 .RS 4
 .TP
 .B \-\-symbol
-Output just the addressed unit's range.  For code names the range is
-prefixed with a
+Output just the addressed unit, numbered by line.  For code names a
+.I within:
+line names the units that contain it and a
 .I calls:
-line.
+line lists what it calls.
 .TP
 .B \-\-query
-Fuzzy search over symbol NAMES.  Structure listing only, no content.
+Search over symbol names, and over slot paths in configs.  Structure
+listing only, no content.
 .TP
 .B \-\-pattern
 Regular expression over content.  Every hit is annotated with the
 smallest enclosing symbol (function, class, ...) when the file is code.
+.TP
+.B \-\-match
+A code pattern (see PATTERNS).  Each hit prints as
+.IR path:line:col ,
+its enclosing symbol, the first line of the match and its captures.
+.B \-\-symbol
+may narrow it to one unit and
+.B \-\-where
+filters captures.
 .RE
+.PP
+A path that does not exist is answered with what does: the nearest
+existing folder and what it holds, and files of the same name under it.
 .TP
 .B create
-Create a new file.  Fails if the file exists.  Code files are re\-parsed
-after writing and a syntax\-error result aborts the create; configs and
-documents are written as\-is.  An empty
+Create a new file, and its missing parent directories.  Fails if the
+file exists.  Code is parsed and JSON, TOML and YAML are validated
+first; a broken
+.B \-\-new\-source
+creates nothing.  An empty
 .B \-\-new\-source
 creates an empty file.
 .TP
@@ -150,31 +197,86 @@ creates an empty file.
 Replace an addressed unit, or the whole file when the address is
 omitted.  An empty
 .B \-\-new\-source
-deletes the resolved range.  Code writes are re\-parsed; a broken result
-aborts and the file stays untouched.
+deletes the unit, as
+.B delete
+would.
 .TP
 .B insert_before
-Splice
+Put
 .B \-\-new\-source
-immediately before the anchor address.  Code writes are re\-parsed;
-text writes validate structure.
+on its own lines above the anchor, at the anchor's indentation.  A
+blank line separates them when the anchor is a multi\-line definition
+or already has one above it.
 .TP
 .B insert_after
-Splice
+Put
 .B \-\-new\-source
-immediately after the anchor address.
+on its own lines below the anchor's line, after any terminator or
+trailing comment on that line.  An anchor inside a statement
+.RI ( main.call )
+inserts after the statement.  Rust struct fields and enum variants get
+their separating comma.  Inside a JSON object the member comma is
+added.
 .TP
 .B delete
-Delete the addressed unit.  The unit's whole line is removed, including
-a field terminator (such as a trailing comma); an adjacent blank line is
-eaten only when the line left behind is surely blank, so a sibling
+Delete the addressed unit with what is attached to it.  When the unit
+has its lines to itself, the lines go, with a trailing
+.B ,
+or
+.BR ; ,
+a trailing comment, and the blank lines that followed it.  A sibling
 sharing the line survives.
 .TP
 .B rename
-Rename a symbol across a code file (function, struct, class, method,
-and so on).
-Every word\-boundary occurrence of the name is replaced.  On text
-files the word is renamed everywhere.
+Rename within one code file, scope aware.  A free item
+.RI ( fn ,
+type, const) is renamed at its definition and its uses, including
+module paths
+.RI ( self::name );
+.I Other::name
+and
+.I x.name
+are left alone.  A member
+.RI ( Type.field ,
+.IR Type.method )
+is renamed at its definition and at member access
+.RI ( x.name ,
+.IR self.name ,
+.IR this.name ,
+.IR Self::name ,
+.IR Type::name ,
+struct literals and patterns).  A bare member name renames that member
+on every type that defines it; a qualified one refuses when another
+type defines the same member, because call sites cannot be told
+apart.  A local is addressed by its scope,
+.IR fn_name.local .
+Shorthand fields keep their meaning (\fI{ x }\fP becomes
+\fI{ x: y }\fP).
+Strings and comments are never touched.  On text files the word is
+renamed everywhere.
+.IP
+Given a directory or glob, rename works across files.  Definitions are
+found in all of them; the same free name defined in two unrelated files
+is refused.  Other files change only where they reach the definition:
+through an import alias (a Zig
+.I @import
+by path or by a
+.B build.zig
+module, a Python module, a JS namespace, a Go package), through an
+imported name
+.RI ( use ,
+.IR "from x import" ,
+.IR "import { x }" ),
+through the same package (Go, Java), or always (C, C++, Ruby).  In
+Java, C++ and Ruby an unqualified use of a member inside its type is
+renamed unless a local of that name shadows it.  Every file is checked
+before any is written.
+.TP
+.B rewrite
+Structural search and replace (see PATTERNS) over a file, directory or
+glob.  Every match is replaced by the template, every changed file is
+re\-parsed, and either all files are written or none.  A pattern that
+matches nothing fails.
 .TP
 .B tools
 Advertise the tool surface.  With
@@ -190,7 +292,10 @@ so growing the CLI never requires a consumer change.
 .SH ADDRESSING
 An address is a single string passed to
 .BR \-\-symbol .
-There are two forms.
+There are two forms.  Both fail when they match more than one place,
+list the matches, and take
+.I #N
+to pin one.
 .SS Named symbols (code)
 A symbol path is dot\-separated segments:
 .sp
@@ -204,8 +309,22 @@ imports
 .PP
 Named segments resolve against the symbol index.  Symbols are the
 named structural definitions a language exposes: functions, methods,
-classes/structs/traits/interfaces, impl blocks, enums, type aliases,
-modules, consts/statics, and struct fields.
+classes/structs/traits/interfaces, impl blocks (named by their type,
+generic and trait impls included), enums and their variants, type
+aliases, modules, consts/statics/vars, struct fields, trait method
+signatures, and HTML/XML elements by tag name.  A later segment
+matches anywhere inside the earlier one.
+.PP
+A unit carries what is attached to it: Rust attributes and doc
+comments, Python decorators, the JS/TS
+.B export
+keyword, decorators and JSDoc block, and the comment lines directly
+above a Go declaration.  Reading, replacing and deleting a unit all
+see the same range.  One member of a grouped declaration
+.RI ( "const ( A; B )"
+in Go,
+.I "const a = 1, b = 2"
+in JS) is just that member.
 .PP
 Control flow is reached with seven alias words:
 .RS 4
@@ -226,6 +345,9 @@ of an
 .BR if ,
 or a catch clause of a
 .BR try .
+.I otherwise#N
+walks an else\-if chain (\fI#2\fP is the branch after the first
+\fBelse if\fP) or picks the Nth catch.
 .TP
 .B loop
 A
@@ -246,50 +368,216 @@ A function call.
 .RE
 .PP
 The walk is document order.  Occurrences are disambiguated with
-.IR #N ;
-.N counts distinct siblings, not nested matches inside earlier matches,
-so a call inside a call is
-.I call#1.call,
+.IR #N ,
+which counts matches that are not nested in an earlier match, so a call
+inside a call is
+.IR call#1.call ,
 not
 .IR call#2 .
 .PP
-A bare name that matches several symbols fails loudly rather than
-guessing.  Qualify by containment
+A name that matches several symbols fails and lists each one with its
+pin: a struct and its impl are
+.I Foo#1
+and
+.IR Foo#2 .
+Qualify by containment
 .RI ( Type.empty
 resolves the method inside the type, even when a free function
 .B empty
-also exists) or pin an occurrence with
+also exists) or pin with
 .IR #N .
+A name that is not found lists the names that are.
 .PP
 The synthetic symbol
 .B imports
-addresses the leading contiguous run of top\-level import/use/require/
-include declarations of any language, as one unit.
+addresses the leading run of top\-level import/use/require/include
+declarations of any language as one unit; comments between them do not
+end the run.
 .SS Shape rungs (any file)
 Four structural rungs address non\-symbol structure on any file,
 including text:
 .sp
 .nf
-token <text>       a single word
-slot <text>        a format\-aware key
-statement <text>   one logical statement or line
-block <text>       an indented region
+token <text>       the text, bounded as a word
+slot <text>        a format\-aware path
+statement <text>   the line containing the text
+block <text>       the blank\-line paragraph containing the text
 .fi
 .PP
 A
 .B slot
-is resolved against the file's format first: a JSON key path
-.RI ( auth.api_url ),
-a YAML/TOML/env key
+is a path into the file's own structure: a JSON key path
+.RI ( auth.api_url ,
+.I items.0.name
+for arrays), a TOML key path
 .RI ( package.version ,
-.RI DATABASE_URL ),
-or a markdown heading.  When the text does not match a format element,
-the slot falls back to an exact substring search.
+.IR dependencies.serde.version ,
+.I bin.1.name
+for
+.BR [[bin]] ,
+or a table as
+.I package
+or
+.IR [package] ),
+a YAML key path
+.RI ( server.port ,
+.I hosts.0
+for sequences), an env key
+.RI ( DATABASE_URL ),
+or a markdown heading
+.RI ( "## Setup"
+or just
+.IR Setup ).
+A path that is not found from the top also matches as a suffix, so
+.I port
+finds
+.I server.port
+when it is the only one.  A path that matches nothing lists the paths
+the file has.  Files of other formats take the slot as an exact
+substring.
 .PP
-On a plain text file, a bare
+For keys,
+.B replace
+swaps the value and keeps the key, unless
+.B \-\-new\-source
+restates the key
+.RI ( "version = \(dq0.4.0\(dq" ),
+in which case the whole entry is replaced.  For TOML tables and
+markdown headings,
+.B replace
+swaps the body under the header.
+.B delete
+removes the whole entry or section, with its comma in JSON.
+.B insert_before
+and
+.B insert_after
+place new entries next to it at its indentation.  To retitle a
+heading, address its line with
+.BR statement .
+.PP
+On a file that is not code, a bare
 .B NAME
-address (no shape word) also resolves as an exact substring.
+address (no shape word) is a
+.BR token .
+.PP
+Text that ends in
+.I #N
+is first looked up as written
+.RI ( "statement color: #333" );
+only when that finds nothing does
+.I #N
+pin the Nth match of the text before it.
+.SH PATTERNS
+A pattern is code in the language of the file it searches, with
+placeholders:
+.RS 4
+.TP
+.B $NAME
+one node (NAME is upper\-case letters, digits and _)
+.TP
+.B $$$NAME
+any run of sibling nodes, including none; separators come with it
+.TP
+.B $_
+one node, not bound
+.RE
+.PP
+A name used twice must match the same text.  Statement patterns are
+parsed inside a function body when they do not parse on their own, so
+.I "if ($C) { $$$B }"
+works in Java and C.  Matches never overlap; the outermost wins.
+.PP
+The
+.B rewrite
+template uses the same names; text is substituted as written, and lines
+after the first take the indentation of the match.  An empty template
+deletes each match.  A template that names something the pattern does
+not bind is refused.
+.PP
+.B \-\-where NAME~regex
+keeps matches whose capture matches;
+.B NAME!~regex
+keeps those whose capture does not.  Repeat
+.B \-\-where
+for more conditions.
+.B \-\-symbol
+keeps only matches inside that unit, an address no other structural
+search tool can take.
+.SH PROSE
+Markdown and plain text are a language like any other.  A file parses
+into sections (its headings), paragraphs, list items, code blocks,
+tables and sentences, and they take the named grammar:
+.sp
+.nf
+Setup                    the whole section, heading included
+Setup.heading            its heading line
+Setup.sentence#2         the second sentence under it
+Install.Linux.item#3     a nested section's third list item
+paragraph#4              the fourth paragraph in the file
+.fi
+.PP
+A heading path is matched exactly, then without regard to case.  A
+unit with no
+.I #N
+is the first.  Sentences end at
+.BR . ,
+.B !
+or
+.B ?
+before a capital, past closing quotes and brackets, but not after
+titles and abbreviations (Dr., e.g.), single initials, decimals,
+inline code or a link.  Line breaks inside a paragraph do not end one.
+.PP
+Replacing or deleting a sentence keeps the spacing around it, and
+deleting the last sentence of a paragraph deletes the paragraph.  An
+inserted list item takes the list's marker, the next number for an
+ordered list.  Paragraphs and sections are kept apart by a blank line.
+A name that is no heading falls back to a word in the text.
+.PP
+.B rename
+on prose renames every form of the word: plural, possessive, past,
+participle and
+.I \-ing
+form, irregular ones included.  Case is kept (grove, Grove, GROVE), a
+or an before it is corrected, a multi\-word term inflects its last
+word, and code, inline code, links and URLs are left alone.
+.I Setup.grove
+renames inside one section.  Given a directory or glob, rename works
+on the prose files when the name is no code definition there.
+.SH NEW SOURCE
+.B \-\-new\-source \-
+reads the text from stdin, so it needs no shell quoting.
+.PP
+New source for named units, statements, blocks and entries is
+re\-indented to where it lands: give it at column zero or indented as
+it appears in the file; its common indentation is removed and the
+target's is applied.  The older form, first line bare and the rest
+indented as in the file, is also understood outside Python.  Blank
+lines at either end are dropped; runuz manages the spacing around
+the unit.
+.PP
+A successful edit prints the edited lines with their numbers, marked
+.B +
+for new text and
+.B |
+for one line of context on each side.  With
+.BR \-\-json ,
+the metadata carries the edited line ranges.
+.SH LANGUAGES
+Rust, Python, Go, JavaScript, TypeScript, TSX, C, C++, Java, Ruby, Zig,
+Bash, HTML and XML are parsed as code, chosen by extension.  English in
+markdown and plain text is parsed as prose (see PROSE).  A file
+without one is chosen by its
+.B #!
+line (sh, bash, dash, ksh, python, ruby, node).  JSON, TOML, YAML and env
+are read through their own structure; any other text is addressed by
+token, line or paragraph.
 .SH PATH RESOLUTION
+For
+.BR read ,
+.B rename
+and
+.BR rewrite ,
 .B \-\-file\-path
 accepts:
 .RS 4
@@ -298,7 +586,9 @@ accepts:
 An absolute path to a file.
 .TP
 .B directory
-An absolute directory; the tool walks it.
+A directory; the tool walks all of it, skipping hidden directories and
+build output (target, node_modules, dist, build and the like).  Symlinks
+are not followed.
 .TP
 .B glob
 A pattern such as
@@ -308,6 +598,13 @@ or
 .RE
 .PP
 Relative patterns are anchored at the current working directory.
+Every other write takes one file.  A symlink is followed and its target is
+edited in place.
+.SH WRITES
+Each edit locks the file, reads it, and replaces it through a temporary
+file in the same directory, so a reader never sees half a write.  The
+file's permissions are kept.  Concurrent runuz edits to one file queue
+up instead of overwriting each other.
 .SH MULTI\-EDIT
 .B \-\-symbols a,b
 (comma\-separated) applies
@@ -315,9 +612,13 @@ Relative patterns are anchored at the current working directory.
 or
 .B delete
 to several named code symbols as one atomic edit: all ranges are
-resolved against the same source, applied in one pass, and written
-once.  Overlapping or adjacent ranges coalesce into a single span.
-Any missing name aborts the whole edit; nothing is applied partially.
+resolved against the same source and written once.
+.B replace
+puts
+.B \-\-new\-source
+in place of the first symbol in file order and deletes the others.
+Nested names coalesce into the outer one.  Any missing name aborts the
+whole edit; nothing is applied partially.
 .SH EXIT STATUS
 .TP
 .B 0
@@ -338,7 +639,7 @@ runuz read --file-path src/main.rs --symbol Server.start
 # Swap a config value by its key
 runuz replace --file-path Cargo.toml \\
         --symbol 'slot package.version' \\
-        --new-source 'version = "0.4.0"'
+        --new-source '"0.4.0"'
 
 # Edit a JSON key path
 runuz replace --file-path app.json \\
@@ -357,12 +658,43 @@ runuz replace --file-path main.rs \\
 # Delete two definitions in one atomic edit
 runuz delete --file-path main.rs --symbols dead_one,dead_two
 
-# Splice a call after a named anchor
+# Add a statement after the second call in main
 runuz insert_after --file-path main.rs \\
-        --symbol Carrier.hold --new-source 'drop_for(&x);'
+        --symbol main.call#2 --new-source 'drop_for(&x);'
 
-# Rename a type everywhere it appears
+# Replace a method with source piped in on stdin
+cat new_start.rs | runuz replace --file-path server.rs \\
+        --symbol Server.start --new-source -
+
+# Delete the impl, not the struct, of the same name
+runuz delete --file-path lib.rs --symbol 'Legacy#2'
+
+# Drop a key and its comma from a JSON object
+runuz delete --file-path app.json --symbol 'slot auth.debug'
+
+# Rename a type, its impls and its uses in one file
 runuz rename --file-path lib.rs --symbol Legacy --new-name Modern
+
+# Rename a local inside one function
+runuz rename --file-path lib.rs --symbol parse.buf --new-name bytes
+
+# Rename a struct everywhere it is reached, across a Zig tree
+runuz rename --file-path src --symbol PortMapping --new-name PortMap
+
+# Preview, then rewrite every debug print in a tree
+runuz read --file-path src --match 'std.debug.print($$$A)'
+runuz rewrite --file-path src --match 'std.debug.print($$$A)' \\
+        --new-source 'std.log.info($$$A)'
+
+# Wrap returned errors, only in one function
+runuz rewrite --file-path main.go --symbol Server.Start \\
+        --match 'if $E != nil { return $E }' \\
+        --new-source 'if $E != nil { return fmt.Errorf("start: %w", $E) }'
+
+# Only calls whose first argument is a string literal
+runuz read --file-path '/repo/**/*.ts' --match 'log($M, $$$R)' \\
+        --where 'M~^"'
+
 
 # Search content, annotated with the enclosing function
 runuz read --file-path '/repo/**/*.rs' --pattern 'TODO'

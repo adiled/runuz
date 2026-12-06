@@ -1,12 +1,16 @@
 use std::path::{Path, PathBuf};
 
-use crate::io::{atomic_write, ok, splice};
-use crate::tools::text as text_scope;
-use crate::{ToolDef, ToolResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::ast::{self, LangSpec, Symbol, SymbolKind};
+use crate::io;
+use crate::layout::{alone_before, excerpt, indent_at, line_end, line_is_blank, line_start, next_line, prev_line_is_blank, shape, shape_inline, LineIndex};
+use crate::tools::edit::{apply, delete_span, line_tail_is_trivia, triples, Change, Op};
+use crate::tools::slots::{self, Format};
+use crate::tools::text::{self, Address};
+use crate::tools::{pattern, read, rename};
+use crate::ToolResult;
 
 #[derive(Deserialize)]
 struct Args {
@@ -20,29 +24,22 @@ struct Args {
     #[serde(default)]
     new_source: Option<String>,
     #[serde(default)]
-    pub new_name: Option<String>,
+    new_name: Option<String>,
+    #[serde(default, rename = "match")]
+    matcher: Option<String>,
+    #[serde(default, rename = "where")]
+    wheres: Option<String>,
 }
 
-fn default_op() -> String { "replace".into() }
+fn default_op() -> String {
+    "replace".into()
+}
 
-#[allow(dead_code)]
-pub(crate) fn def() -> ToolDef {
-    ToolDef {
-        name: "runuz_code".into(),
-        description: "Author files: create | replace | insert_before | insert_after | delete | rename. Every unit of the file is addressable by --symbol. A name (fn/Class.method/imports, dot-nested sub-walks body/when/otherwise/loop/try/return/call, #N disambiguation) or a shape rung ('token <t>' | 'slot <s>' | 'statement <s>' | 'block <s>'). Slot is format-aware (JSON key-path, YAML/TOML/env key, markdown heading) with exact-substring fallback. A plain name on a non-code file finds its exact text. No symbol means a whole-file replace. Every code write is re-parsed; a syntax-error result aborts the write. Text writes validate structure (JSON stays JSON).".into(),
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "file_path":  { "type": "string", "description": "Absolute path to the file." },
-                "operation":  { "type": "string", "description": "One of: create, replace, insert_before, insert_after, delete, rename. Default: replace." },
-                "symbol":     { "type": "string", "description": "Address of the unit to edit: a symbol NAME (code files; dot-separated 'Class.method', sub-walks 'alpha.body', 'alpha.when.otherwise#2', synthetic 'imports') or a shape rung 'token <t>' / 'slot <s>' / 'statement <s>' / 'block <s>' (rungs resolve by shape on any file; slot is format-aware and falls back to exact substring). On non-code files, a bare name resolves as its exact text." },
-                "symbols":    { "type": "string", "description": "Comma-separated list of symbol names for one atomic replace/delete, contiguous or not. Any missing name aborts with no partial edit." },
-                "new_source": { "type": "string", "description": "The new source. Required for create/replace/insert. Empty string deletes the addressed range." },
-                "new_name":   { "type": "string", "description": "Rename target (operation rename)." },
-            },
-            "required": ["file_path"],
-        }),
-    }
+struct Plan {
+    updated: String,
+    label: String,
+    ranges: Vec<(usize, usize)>,
+    whole: bool,
 }
 
 pub async fn run(args: Value) -> ToolResult {
@@ -51,1025 +48,743 @@ pub async fn run(args: Value) -> ToolResult {
         Err(e) => return ToolResult::error(format!("invalid args: {e}")),
     };
     let path = PathBuf::from(&args.file_path);
-
     if args.operation == "create" {
-        return op_create(&path, ast::detect_language(&path), args.new_source.as_deref());
+        return create(&path, args.new_source.as_deref());
     }
-
+    if args.operation == "rewrite" {
+        return rewrite(&args);
+    }
+    let op = match Op::parse(&args.operation) {
+        Ok(op) => op,
+        Err(e) => return ToolResult::error(e),
+    };
+    let many = path.is_dir() || (!path.exists() && read::is_glob(&args.file_path));
+    if many && op == Op::Rename {
+        return rename_many(&args);
+    }
+    if many {
+        return ToolResult::error(format!(
+            "{} takes one file path; '{}' is a {}. Directories and globs are for read, rename and rewrite",
+            op.name(), args.file_path, if path.is_dir() { "directory" } else { "glob" }
+        ));
+    }
     let lang = ast::detect_language(&path);
-    let address = args.symbol.as_deref().map(text_scope::classify);
-
-    match address {
-        Some(text_scope::Address::Shape(scope, text)) => {
-            shape_op(&path, lang, &args.operation, scope, text, args.new_source.as_deref())
-        }
-        Some(text_scope::Address::Name(name)) => {
-            name_op(&path, lang, &args.operation, Some(name), args.symbols.as_deref(),
-                    args.new_source.as_deref(), args.new_name.as_deref())
-        }
-        None => name_op(&path, lang, &args.operation, None, args.symbols.as_deref(),
-                        args.new_source.as_deref(), args.new_name.as_deref()),
+    let outcome = io::rewrite(&path, |original| {
+        let plan = plan(original, &path, lang, op, &args)?;
+        Ok((plan.updated.clone(), plan))
+    });
+    match outcome {
+        Ok(plan) => report(&path, op, plan),
+        Err(e) => ToolResult::error(e),
     }
 }
 
-fn shape_op(
-    path: &Path, lang: Option<LangSpec>, operation: &str, scope: text_scope::TextScope, text: &str,
-    new_source: Option<&str>,
-) -> ToolResult {
-    let original = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => return ToolResult::error(format!("read failed: {e}")),
-    };
-    let (start, end) = match text_scope::resolve(&original, path, scope, text) {
-        Some(r) => r,
-        None => return ToolResult::error(format!(
-            "{} '{text}' not found in {}. Read the file first to see its content.",
-            scope.tag(), path.display()
-        )),
-    };
-    text_op(path, lang, operation, scope.tag(), text, start, end, new_source)
+pub(crate) struct Planned {
+    pub path: PathBuf,
+    pub original: String,
+    pub updated: String,
+    pub ranges: Vec<(usize, usize)>,
+    pub count: usize,
 }
 
-fn name_op(
-    path: &Path, lang: Option<LangSpec>, operation: &str, name: Option<&str>, symbols: Option<&str>,
-    new_source: Option<&str>, new_name: Option<&str>,
-) -> ToolResult {
-    if operation == "rename" {
-        return match name {
-            Some(n) => op_rename(path, lang, Some(n), new_name),
-            None => ToolResult::error("rename needs --symbol (the name to rename)"),
-        };
+pub(crate) fn code_files(raw: &str) -> Result<Vec<(PathBuf, String, LangSpec)>, String> {
+    let targets = read::resolve_targets(raw);
+    if targets.is_empty() {
+        return Err(read::missing_path(raw));
     }
-    if let Some(list) = symbols {
-        let l = match lang {
-            Some(l) => l,
-            None => return ToolResult::error("--symbols (multi) needs a code file. Use a single --symbol on text."),
-        };
-        return match operation {
-            "replace" => op_replace(path, l, name, Some(list), new_source),
-            "delete" => op_delete(path, l, name, Some(list)),
-            other => ToolResult::error(format!(
-                "operation '{other}' does not take --symbols (only replace and delete do)"
-            )),
-        };
+    let files: Vec<(PathBuf, String, LangSpec)> = targets.into_iter()
+        .filter_map(|p| {
+            let lang = ast::detect_language(&p)?;
+            let src = std::fs::read_to_string(&p).ok()?;
+            Some((p, src, lang))
+        })
+        .collect();
+    if files.is_empty() {
+        return Err(format!("no code files under '{raw}'"));
     }
-    let name = match name {
-        Some(n) => n,
-        None => {
-            if operation == "replace" {
-                return match lang {
-                    Some(l) => op_replace(path, l, None, None, new_source),
-                    None => whole_file_text_replace(path, new_source),
-                };
-            }
-            return ToolResult::error(format!(
-                "{} needs an address: --symbol NAME or --symbol 'rung <text>'.",
-                operation
-            ));
-        }
-    };
-    match lang {
-        Some(l) => match operation {
-            "replace" => op_replace(path, l, Some(name), None, new_source),
-            "insert_before" => op_insert(path, l, Some(name), new_source, Anchor::Before),
-            "insert_after"  => op_insert(path, l, Some(name), new_source, Anchor::After),
-            "delete" => op_delete(path, l, Some(name), None),
-            "rename" => unreachable!(),
-            other => ToolResult::error(format!(
-                "unknown operation '{other}' - pick one of: create, replace, insert_before, insert_after, delete, rename"
-            )),
-        },
-        None => {
-            let original = match std::fs::read_to_string(path) {
-                Ok(s) => s,
-                Err(e) => return ToolResult::error(format!("read failed: {e}")),
-            };
-            let idx = match original.find(name) {
-                Some(i) => i,
-                None => return ToolResult::error(format!(
-                    "'{name}' not found in {}. Read the file first to see its content.",
-                    path.display()
-                )),
-            };
-            text_op(path, None, operation, "symbol", name, idx, idx + name.len(), new_source)
-        }
-    }
+    Ok(files)
 }
 
-fn text_op(
-    path: &Path, lang: Option<LangSpec>, operation: &str, tag: &str, label: &str,
-    start: usize, end: usize, new_source: Option<&str>,
-) -> ToolResult {
-    let original = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => return ToolResult::error(format!("read failed: {e}")),
-    };
-    let (updated, action) = match operation {
-        "replace" => {
-            let src = match new_source {
-                Some(s) => s,
-                None => return ToolResult::error("replace needs new_source"),
-            };
-            (splice(&original, start, end, src), if src.is_empty() { "Deleted" } else { "Replaced" })
-        }
-        "insert_before" => {
-            let src = match new_source {
-                Some(s) => s,
-                None => return ToolResult::error("insert needs new_source"),
-            };
-            (splice(&original, start, start, src), "Inserted")
-        }
-        "insert_after" => {
-            let src = match new_source {
-                Some(s) => s,
-                None => return ToolResult::error("insert needs new_source"),
-            };
-            (splice(&original, end, end, src), "Inserted")
-        }
-        "delete" => (splice(&original, start, end, ""), "Deleted"),
-        other => return ToolResult::error(format!(
-            "operation '{other}' cannot be addressed. Use create/rename for files, or replace/insert_before/insert_after/delete for units"
-        )),
-    };
-    match lang {
-        Some(l) => {
-            if let Err(msg) = ast::validate_edited(&original, &updated, l, &[(start, end)]) {
-                return ToolResult::error(format!(
-                    "rejected - result has {msg}; original left untouched"
-                ));
-            }
-        }
-        None => {
-            if let Err(msg) = text_scope::validate_structure(path, &original, &updated) {
-                return ToolResult::error(format!(
-                    "edit would corrupt {} - {msg}. File NOT modified; fix your replacement and try again.",
-                    path.display()
-                ));
-            }
-        }
-    }
-    if let Err(e) = atomic_write(path, &updated) {
-        return ToolResult::error(format!("write failed: {e}"));
-    }
-    ok(
-        format!("{action} {tag} '{label}' in {} ({} bytes)", path.display(), updated.len()),
-        path,
-    )
-}
-
-fn op_create(path: &Path, lang: Option<LangSpec>, new_source: Option<&str>) -> ToolResult {
-    let src = match new_source {
-        Some(s) => s,
-        None => return ToolResult::error("create needs new_source"),
-    };
-    if path.exists() {
-        return ToolResult::error(format!(
-            "{} already exists. Use operation replace to modify, or insert_before / insert_after to add adjacent to an existing symbol.",
-            path.display()
-        ));
-    }
-    if let Some(l) = lang {
-        if let Err(msg) = ast::validate_syntax(src, l) {
-            return ToolResult::error(format!("rejected - new_source has {msg}"));
-        }
-    }
-    if let Some(parent) = path.parent() {
-        if !parent.exists() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                return ToolResult::error(format!("mkdir -p failed: {e}"));
-            }
-        }
-    }
-    if let Err(e) = atomic_write(path, src) {
-        return ToolResult::error(format!("write failed: {e}"));
-    }
-    ok(format!("Created {} ({} bytes)", path.display(), src.len()), path)
-}
-
-fn whole_file_text_replace(path: &Path, new_source: Option<&str>) -> ToolResult {
-    let new = match new_source {
-        Some(s) => s.to_string(),
-        None => return ToolResult::error("replace needs new_source"),
-    };
-    let original = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => return ToolResult::error(format!("read failed: {e}")),
-    };
-    if let Err(msg) = text_scope::validate_structure(path, &original, &new) {
-        return ToolResult::error(format!(
-            "edit would corrupt {} - {msg}. File NOT modified; fix your replacement and try again.",
-            path.display()
-        ));
-    }
-    if let Err(e) = atomic_write(path, &new) {
-        return ToolResult::error(format!("write failed: {e}"));
-    }
-    ok(format!("Replaced whole file in {} ({} bytes)", path.display(), new.len()), path)
-}
-
-fn op_replace(
-    path: &Path, lang: LangSpec, symbol: Option<&str>, symbols: Option<&str>, new_source: Option<&str>,
-) -> ToolResult {
-    let new = match new_source {
-        Some(s) => s.to_string(),
-        None => return ToolResult::error("replace needs new_source"),
-    };
-    let original = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => return ToolResult::error(format!("read failed: {e}")),
-    };
-
-    let (updated, edit_ranges) = if let Some(list) = symbols {
-        match replace_multi(&original, lang, &list, &new) {
-            Err(e) => return ToolResult::error(format!("{e}")),
-            Ok((u, ranges)) => (u, ranges),
-        }
-    } else {
-        match symbol {
-            None => (new.clone(), vec![(0, original.len())]),
-            Some(sym_name) => match locate_symbol(&original, lang, sym_name) {
-                Err(e) => return ToolResult::error(format!("{e}")),
-                Ok(sym) => (splice(&original, sym.start_byte, sym.end_byte, &new),
-                             vec![(sym.start_byte, sym.end_byte)]),
-            },
-        }
-    };
-
-    if let Err(msg) = ast::validate_edited(&original, &updated, lang, &edit_ranges) {
-        return ToolResult::error(format!("rejected - result has {msg}; original left untouched"));
-    }
-    if let Err(e) = atomic_write(path, &updated) {
-        return ToolResult::error(format!("write failed: {e}"));
-    }
-    let scope = symbol.map(|s| format!("symbol {s}")).unwrap_or_else(|| "whole file".into());
-    ok(format!("Replaced {} in {} ({} bytes)", scope, path.display(), updated.len()), path)
-}
-
-#[derive(Clone, Copy)]
-enum Anchor { Before, After }
-
-fn op_insert(
-    path: &Path, lang: LangSpec, symbol: Option<&str>, new_source: Option<&str>, anchor: Anchor,
-) -> ToolResult {
-    let new = match new_source {
-        Some(s) => s,
-        None => return ToolResult::error("insert needs new_source"),
-    };
-    let sym_name = match symbol {
-        Some(s) => s,
-        None => return ToolResult::error("insert needs symbol (the anchor)"),
-    };
-    let original = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => return ToolResult::error(format!("read failed: {e}")),
-    };
-    let sym = match locate_symbol(&original, lang, sym_name) {
-        Err(e) => return ToolResult::error(format!("{e}")),
-        Ok(s) => s,
-    };
-    let insert_at = match anchor {
-        Anchor::Before => line_start_if_indented_alone(&original, sym.start_byte),
-        Anchor::After  => sym.end_byte,
-    };
-    let separator = if new.ends_with('\n') { "\n" } else { "\n\n" };
-    let payload = match anchor {
-        Anchor::Before => format!("{new}{separator}"),
-        Anchor::After  => format!("{separator}{new}"),
-    };
-    let updated = splice(&original, insert_at, insert_at, &payload);
-    let edit_ranges = vec![(insert_at, insert_at)];
-
-    if let Err(msg) = ast::validate_edited(&original, &updated, lang, &edit_ranges) {
-        return ToolResult::error(format!("rejected - result has {msg}; original left untouched"));
-    }
-    if let Err(e) = atomic_write(path, &updated) {
-        return ToolResult::error(format!("write failed: {e}"));
-    }
-    let where_str = match anchor { Anchor::Before => "before", Anchor::After => "after" };
-    ok(
-        format!("Inserted {} bytes {where_str} '{sym_name}' in {}", new.len(), path.display()),
-        path,
-    )
-}
-
-fn op_delete(path: &Path, lang: LangSpec, symbol: Option<&str>, symbols: Option<&str>) -> ToolResult {
-    let original = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => return ToolResult::error(format!("read failed: {e}")),
-    };
-    let (updated, edit_ranges) = if let Some(list) = symbols {
-        match delete_multi_span(&original, lang, &list) {
-            Err(e) => return ToolResult::error(format!("{e}")),
-            Ok((u, ranges)) => (u, ranges),
-        }
-    } else {
-        let sym_name = match symbol {
-            Some(s) => s,
-            None => return ToolResult::error("delete needs symbol (or --symbols A,B)"),
-        };
-        let sym = match locate_symbol(&original, lang, sym_name) {
-            Err(e) => return ToolResult::error(format!("{e}")),
-            Ok(s) => s,
-        };
-        let start = line_start_if_indented_alone(&original, sym.start_byte);
-        let end = maybe_eat_blank_line(&original, extend_field_terminator(&original, sym.end_byte, sym.kind));
-        (splice(&original, start, end, ""), vec![(start, end)])
-    };
-
-    if let Err(msg) = ast::validate_edited(&original, &updated, lang, &edit_ranges) {
-        return ToolResult::error(format!("rejected - result has {msg}; original left untouched"));
-    }
-    if let Err(e) = atomic_write(path, &updated) {
-        return ToolResult::error(format!("write failed: {e}"));
-    }
-    let what = match (&symbols, &symbol) {
-        (Some(list), _) => format!("symbols '{list}'"),
-        (None, Some(n)) => format!("symbol '{n}'"),
-        (None, None) => "symbol".into(),
-    };
-    ok(format!("Deleted {what} from {}", path.display()), path)
-}
-
-fn op_rename(
-    path: &Path, lang: Option<LangSpec>, symbol: Option<&str>, new_name: Option<&str>,
-) -> ToolResult {
-    let sym_name = match symbol {
-        Some(s) => s,
-        None => return ToolResult::error("rename needs symbol (the name to rename)"),
-    };
-    let replacement = match new_name {
-        Some(s) => s,
-        None => return ToolResult::error("rename needs new_name"),
-    };
-    let original = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => return ToolResult::error(format!("read failed: {e}")),
-    };
-    let l = match lang {
-        Some(l) => l,
-        None => {
-            let re = match regex::Regex::new(&format!(r"\b{}\b", regex::escape(sym_name))) {
-                Ok(r) => r,
-                Err(e) => return ToolResult::error(format!("bad rename target: {e}")),
-            };
-            if !re.is_match(&original) {
-                return ToolResult::error(format!("'{sym_name}' not found in {}", path.display()));
-            }
-            let updated = re.replace_all(&original, replacement).into_owned();
-            if let Err(e) = atomic_write(path, &updated) {
-                return ToolResult::error(format!("write failed: {e}"));
-            }
-            return ok(
-                format!("Renamed '{sym_name}' to '{replacement}' in {} (text, word-boundary)", path.display()),
-                path,
-            );
-        }
-    };
-    let tree = match ast::parse(&original, l) {
-        Some(t) => t,
-        None => return ToolResult::error("parser unavailable".to_string()),
-    };
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    let mut cursor = tree.walk();
-    let mut done = false;
-    while !done {
-        let node = cursor.node();
-        if node.kind() == "identifier" || node.kind() == "type_identifier" || node.kind() == "field_identifier" {
-            if let Ok(text) = node.utf8_text(original.as_bytes()) {
-                if text == sym_name {
-                    ranges.push((node.start_byte(), node.end_byte()));
-                }
-            }
-        }
-        if cursor.goto_first_child() {
-            continue;
-        }
-        loop {
-            if cursor.goto_next_sibling() {
-                break;
-            }
-            if !cursor.goto_parent() {
-                done = true;
-                break;
-            }
-        }
-    }
-    if ranges.is_empty() {
-        return ToolResult::error(format!("symbol '{sym_name}' not found in {}", path.display()));
-    }
-    let mut updated = original.clone();
-    for (s, e) in ranges.iter().rev() {
-        updated.replace_range(*s..*e, replacement);
-    }
-    if let Err(msg) = ast::validate_edited(&original, &updated, l, &ranges) {
-        return ToolResult::error(format!("rejected - result has {msg}; original left untouched"));
-    }
-    if let Err(e) = atomic_write(path, &updated) {
-        return ToolResult::error(format!("write failed: {e}"));
-    }
-    ok(format!("Renamed '{sym_name}' to '{replacement}' in {} ({} occurrences)", path.display(), ranges.len()), path)
-}
-
-fn locate_symbol(source: &str, lang: LangSpec, name: &str) -> Result<Symbol, String> {
-    if name == "imports" {
-        return synthesize_imports(source, lang)
-            .ok_or_else(|| format!("no import block found in source"));
-    }
-    let (start_byte, end_byte, start_row, end_row) = ast::resolve_path(source, lang, name)?;
-    Ok(Symbol {
-        name: name.to_string(),
-        kind: SymbolKind::Other,
-        start_byte, end_byte, start_row, end_row,
-    })
-}
-
-fn resolve_multi(source: &str, lang: LangSpec, list: &str) -> Result<Vec<Symbol>, String> {
+pub(crate) fn plan_files(
+    files: &[(PathBuf, String, LangSpec)], planned: Vec<(usize, Vec<Change>)>,
+) -> Result<Vec<Planned>, String> {
     let mut out = Vec::new();
-    for name in list.split(',') {
-        let name = name.trim();
-        if name.is_empty() { continue; }
-        let sym = match locate_symbol(source, lang, name) {
-            Err(e) => return Err(format!("{e}. No partial edit applied")),
-            Ok(s) => s,
-        };
-        out.push(sym);
+    for (i, mut changes) in planned {
+        let (path, original, lang) = &files[i];
+        let count = changes.len();
+        let (updated, ranges) = apply(original, &mut changes)?;
+        ast::validate_edited(original, &updated, *lang, &triples(&changes))
+            .map_err(|m| format!("{}: rejected - {m}; nothing written", path.display()))?;
+        out.push(Planned { path: path.clone(), original: original.clone(), updated, ranges, count });
     }
-    if out.is_empty() { return Err("symbols list is empty; nothing to edit".into()); }
-    out.sort_by_key(|s| s.start_byte);
     Ok(out)
 }
 
-fn replace_multi(source: &str, lang: LangSpec, list: &str, new_source: &str) -> Result<(String, Vec<(usize, usize)>), String> {
-    let syms = resolve_multi(source, lang, list)?;
-    let mut ranges: Vec<(usize, usize)> =
-        syms.iter().map(|s| (s.start_byte, s.end_byte)).collect();
-    ranges.sort_by_key(|r| r.0);
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for (s, e) in ranges {
-        if let Some(last) = merged.last_mut() {
-            if s <= last.1 { last.1 = last.1.max(e); continue; }
+pub(crate) fn write_files(planned: &[Planned]) -> Result<(), String> {
+    for (n, p) in planned.iter().enumerate() {
+        io::rewrite(&p.path, |current| {
+            if current == p.original {
+                Ok((p.updated.clone(), ()))
+            } else {
+                Err(format!(
+                    "{} changed while the edit was planned; {n} file(s) before it were written",
+                    p.path.display()
+                ))
+            }
+        })?;
+    }
+    Ok(())
+}
+
+pub(crate) fn report_files(head: String, planned: &[Planned]) -> ToolResult {
+    let mut out = head;
+    let mut files = Vec::new();
+    for p in planned {
+        out.push_str(&format!("\n\n{} ({} change(s))\n", p.path.display(), p.count));
+        out.push_str(excerpt(&p.updated, &p.ranges).trim_end());
+        let lines = LineIndex::new(&p.updated);
+        files.push(json!({
+            "path": p.path.display().to_string(),
+            "edits": p.ranges.iter().map(|&(s, e)| json!({"start_line": lines.row(s), "end_line": lines.last_row(s, e)})).collect::<Vec<_>>(),
+        }));
+    }
+    ToolResult {
+        output: out,
+        title: None,
+        metadata: Some(json!({ "files": files })),
+        is_error: false,
+    }
+}
+
+fn prose_files(raw: &str) -> Vec<(PathBuf, String, bool)> {
+    read::resolve_targets(raw).into_iter()
+        .filter(|p| ast::detect_language(p).is_none())
+        .filter_map(|p| {
+            let markdown = crate::prose::is_prose(&p)?;
+            let src = std::fs::read_to_string(&p).ok()?;
+            Some((p, src, markdown))
+        })
+        .collect()
+}
+
+fn rename_prose_many(raw: &str, symbol: &str, new_name: &str, code_err: String) -> Result<ToolResult, String> {
+    let files = prose_files(raw);
+    if files.is_empty() {
+        return Err(code_err);
+    }
+    let mut planned = Vec::new();
+    let mut total = 0;
+    for (path, src, markdown) in &files {
+        let Ok((mut changes, _)) = rename::plan_prose(src, *markdown, symbol, new_name) else { continue };
+        let count = changes.len();
+        total += count;
+        let (updated, ranges) = apply(src, &mut changes)?;
+        planned.push(Planned { path: path.clone(), original: src.clone(), updated, ranges, count });
+    }
+    if planned.is_empty() {
+        return Err(format!("{code_err}; and '{symbol}' does not occur in any of {} prose file(s)", files.len()));
+    }
+    write_files(&planned)?;
+    Ok(report_files(
+        format!("Renamed '{symbol}' to '{new_name}' in prose ({total} change(s) across {} files)", planned.len()),
+        &planned,
+    ))
+}
+
+fn rename_many(args: &Args) -> ToolResult {
+    let (Some(symbol), Some(new_name)) = (args.symbol.as_deref(), args.new_name.as_deref()) else {
+        return ToolResult::error("rename needs --symbol and --new-name");
+    };
+    let code = code_files(&args.file_path).and_then(|files| {
+        let planned = rename::plan_project(&files, symbol, new_name)?;
+        let label = rename::project_label(symbol, new_name, &planned);
+        Ok((plan_files(&files, planned)?, label))
+    });
+    let result = match code {
+        Ok((planned, label)) => write_files(&planned).map(|_| report_files(format!("Renamed {label}"), &planned)),
+        Err(e) if e.contains("is not defined") || e.contains("no code files") || e.starts_with("No file") => {
+            rename_prose_many(&args.file_path, symbol, new_name, e)
         }
-        merged.push((s, e));
-    }
-    let mut out = source.to_string();
-    for &(s, e) in merged.iter().rev() { out = splice(&out, s, e, new_source); }
-    Ok((out, merged))
+        Err(e) => Err(e),
+    };
+    result.unwrap_or_else(ToolResult::error)
 }
 
-fn delete_multi_span(source: &str, lang: LangSpec, list: &str) -> Result<(String, Vec<(usize, usize)>), String> {
-    let syms = resolve_multi(source, lang, list)?;
-    let mut ranges: Vec<(usize, usize)> = syms.iter().map(|s| {
-        let start = line_start_if_indented_alone(source, s.start_byte);
-        let end = maybe_eat_blank_line(source, extend_field_terminator(source, s.end_byte, s.kind));
-        (start, end)
-    }).collect();
-    ranges.sort_by_key(|r| r.0);
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for (s, e) in ranges {
-        if let Some(last) = merged.last_mut() {
-            if s <= last.1 { last.1 = last.1.max(e); continue; }
+fn rewrite(args: &Args) -> ToolResult {
+    let Some(raw) = args.matcher.as_deref() else {
+        return ToolResult::error("rewrite needs --match (the pattern)");
+    };
+    let Some(template) = args.new_source.as_deref() else {
+        return ToolResult::error("rewrite needs --new-source (the template; '' deletes each match)");
+    };
+    let result = code_files(&args.file_path).and_then(|files| {
+        let wheres = pattern::parse_wheres(args.wheres.as_slice())?;
+        let mut compiled: Vec<(LangSpec, Result<pattern::Pattern, String>)> = Vec::new();
+        let mut planned = Vec::new();
+        let mut matches = 0;
+        for (i, (path, src, lang)) in files.iter().enumerate() {
+            if !compiled.iter().any(|(l, _)| l == lang) {
+                compiled.push((*lang, pattern::compile(raw, *lang)));
+            }
+            let Some((_, Ok(pat))) = compiled.iter().find(|(l, _)| l == lang) else { continue };
+            pattern::check_template(template, pat)?;
+            let scope = match args.symbol.as_deref() {
+                Some(addr) => match ast::resolve_path(src, *lang, addr) {
+                    Ok(sym) => Some((sym.start_byte, sym.end_byte)),
+                    Err(e) if files.len() == 1 => return Err(format!("{}: {e}", path.display())),
+                    Err(_) => continue,
+                },
+                None => None,
+            };
+            let Some(tree) = ast::parse(src, *lang) else { continue };
+            let hits = pattern::find(pat, src, &tree, scope, &wheres);
+            matches += hits.len();
+            if !hits.is_empty() {
+                planned.push((i, pattern::changes(template, &hits, src)));
+            }
         }
-        merged.push((s, e));
+        if compiled.iter().all(|(_, c)| c.is_err()) {
+            let (_, err) = compiled.into_iter().next().ok_or("no code files")?;
+            return Err(err.err().unwrap_or_default());
+        }
+        if planned.is_empty() {
+            return Err(format!("the pattern matched nothing in {} file(s); nothing written", files.len()));
+        }
+        let done = plan_files(&files, planned)?;
+        write_files(&done)?;
+        Ok(report_files(format!("Rewrote {matches} match(es) across {} file(s)", done.len()), &done))
+    });
+    result.unwrap_or_else(ToolResult::error)
+}
+
+fn create(path: &Path, new_source: Option<&str>) -> ToolResult {
+    let Some(src) = new_source else {
+        return ToolResult::error("create needs --new-source (pass '' for an empty file)");
+    };
+    if path.exists() {
+        return ToolResult::error(format!(
+            "{} already exists. Use replace to modify it, or insert_before / insert_after to add next to an existing unit.",
+            path.display()
+        ));
     }
-    let mut out = source.to_string();
-    for &(s, e) in merged.iter().rev() { out = splice(&out, s, e, ""); }
-    Ok((out, merged))
+    let checked = match ast::detect_language(path) {
+        Some(lang) => ast::validate_syntax(src, lang),
+        None => text::validate_structure(path, None, src),
+    };
+    if let Err(msg) = checked {
+        return ToolResult::error(format!("rejected - new_source has {msg}"));
+    }
+    if let Err(e) = io::create_new(path, src) {
+        return ToolResult::error(e);
+    }
+    io::ok(format!("Created {} ({} lines)", path.display(), line_count(src)), path, None)
 }
 
-pub(crate) fn imports_symbol(source: &str, lang: LangSpec) -> Option<(usize, usize, usize, usize)> {
-    synthesize_imports(source, lang).map(|s| (s.start_byte, s.end_byte, s.start_row, s.end_row))
+fn line_count(s: &str) -> usize {
+    s.lines().count()
 }
 
-fn synthesize_imports(source: &str, lang: LangSpec) -> Option<Symbol> {
-    let tree = ast::parse(source, lang)?;
-    let root = tree.root_node();
-    let mut cur = root.walk();
-    let mut first_byte: Option<usize> = None;
-    let mut last_byte: usize = 0;
-    let mut last_row: usize = 1;
-    for child in root.children(&mut cur) {
-        let kind = child.kind();
-        let is_import = matches!(
-            kind,
-            "use_declaration"
-            | "extern_crate_declaration"
-            | "import_statement"
-            | "import_from_statement"
-            | "import_declaration"
-            | "import_spec"
-            | "require_statement"
-            | "preproc_include"
-        );
-        if is_import {
-            if first_byte.is_none() { first_byte = Some(child.start_byte()); }
-            last_byte = child.end_byte();
-            last_row = child.end_position().row + 1;
-        } else if first_byte.is_some() {
-            break;
+fn significant(path: &Path, lang: Option<LangSpec>) -> bool {
+    lang.is_some_and(LangSpec::indent_is_syntax) || slots::format_of(path) == Some(Format::Yaml)
+}
+
+fn plan(original: &str, path: &Path, lang: Option<LangSpec>, op: Op, args: &Args) -> Result<Plan, String> {
+    let new = args.new_source.as_deref();
+    let (mut changes, label, whole) = match op {
+        Op::Rename => {
+            let sym = args.symbol.as_deref().ok_or("rename needs --symbol (the name to rename)")?;
+            let new_name = args.new_name.as_deref().ok_or("rename needs --new-name")?;
+            let (changes, label) = match (lang, crate::prose::is_prose(path)) {
+                (Some(l), _) => rename::plan_code(original, l, sym, new_name)?,
+                (None, Some(markdown)) => rename::plan_prose(original, markdown, sym, new_name)?,
+                (None, None) => rename::plan_text(original, sym, new_name)?,
+            };
+            (changes, label, false)
+        }
+        _ => match (args.symbol.as_deref(), args.symbols.as_deref()) {
+            (Some(_), Some(_)) => return Err("give exactly one of --symbol, --symbols".into()),
+            (None, Some(list)) => {
+                let l = lang.ok_or("--symbols needs a code file; use a single --symbol on text")?;
+                (multi(original, l, op, list, new)?, format!("symbols '{list}'"), false)
+            }
+            (Some(addr), None) => (single(original, path, lang, op, addr, new)?, label_for(addr), false),
+            (None, None) if op == Op::Replace => {
+                let text = new.ok_or("replace needs --new-source")?;
+                (vec![Change::new(0, original.len(), text)], "whole file".into(), true)
+            }
+            (None, None) => return Err(format!(
+                "{} needs an address: --symbol NAME or --symbol 'rung <text>'",
+                args.operation
+            )),
+        },
+    };
+    let (updated, ranges) = apply(original, &mut changes)?;
+    match lang {
+        Some(l) => ast::validate_edited(original, &updated, l, &triples(&changes))
+            .map_err(|m| format!("rejected - {m}; original left untouched"))?,
+        None => text::validate_structure(path, Some(original), &updated).map_err(|m| format!(
+            "edit would corrupt {} - {m}. File NOT modified; fix your replacement and try again.",
+            path.display()
+        ))?,
+    }
+    Ok(Plan { updated, label, ranges, whole })
+}
+
+fn label_for(addr: &str) -> String {
+    match text::classify(addr) {
+        Address::Shape(scope, t) => format!("{} '{t}'", scope.tag()),
+        Address::Name(n) => format!("symbol '{n}'"),
+    }
+}
+
+fn single(
+    src: &str, path: &Path, lang: Option<LangSpec>, op: Op, addr: &str, new: Option<&str>,
+) -> Result<Vec<Change>, String> {
+    let sig = significant(path, lang);
+    match (text::classify(addr), lang) {
+        (Address::Shape(scope, t), _) => {
+            let unit = text::resolve(src, path, scope, t)?;
+            text::plan(src, op, &unit, new, sig)
+        }
+        (Address::Name(name), Some(l)) => named(src, l, op, name, new),
+        (Address::Name(name), None) => {
+            let unit = text::resolve_name(src, path, name)?;
+            text::plan(src, op, &unit, new, sig)
         }
     }
-    let start_byte = first_byte?;
-    Some(Symbol {
-        name: "imports".into(),
-        kind: SymbolKind::Imports,
-        start_byte,
-        end_byte: last_byte,
-        start_row: source[..start_byte].lines().count().max(1),
-        end_row: last_row,
-    })
 }
 
-fn line_start_if_indented_alone(source: &str, index: usize) -> usize {
-    let mut i = index;
-    while i > 0 && &source[i - 1..i] != "\n" { i -= 1; }
-    for k in i..index {
-        let ch = &source[k..k + 1];
-        if ch != " " && ch != "\t" { return index; }
+fn needs<'a>(new: Option<&'a str>, op: &str) -> Result<&'a str, String> {
+    new.ok_or_else(|| format!("{op} needs --new-source"))
+}
+
+fn named(src: &str, lang: LangSpec, op: Op, addr: &str, new: Option<&str>) -> Result<Vec<Change>, String> {
+    let sym = ast::resolve_path(src, lang, addr)?;
+    let sig = lang.indent_is_syntax();
+    match op {
+        Op::Replace => {
+            let text = needs(new, "replace")?;
+            if text.trim().is_empty() {
+                return Ok(vec![Change::cut(delete_span(src, sym.start_byte, sym.end_byte))]);
+            }
+            let indent = indent_at(src, sym.start_byte);
+            Ok(vec![Change::new(sym.start_byte, sym.end_byte, shape_inline(text, indent, sig))])
+        }
+        Op::Delete => Ok(vec![Change::cut(delete_span(src, sym.start_byte, sym.end_byte))]),
+        Op::InsertBefore => insert_before(src, lang, &sym, needs(new, "insert_before")?),
+        Op::InsertAfter => insert_after(src, lang, &sym, needs(new, "insert_after")?),
+        Op::Rename => Err("rename is handled separately".into()),
     }
-    i
 }
 
-fn extend_field_terminator(source: &str, end: usize, _kind: SymbolKind) -> usize {
-    let rest = &source[end..];
-    let trimmed = rest.trim_start_matches([' ', '\t']);
-    if trimmed.starts_with(',') || trimmed.starts_with(';') {
-        let after = trimmed[1..].trim_start_matches([' ', '\t']);
-        if after.is_empty() || after.starts_with('\n') {
-            return end + 1;
+fn comma_listed(lang: LangSpec, sym: &Symbol) -> bool {
+    lang == LangSpec::Rust && sym.kind == SymbolKind::Field
+}
+
+fn spans_lines(sym: &Symbol) -> bool {
+    sym.end_row > sym.start_row && sym.kind.is_definition()
+}
+
+fn insert_before(src: &str, lang: LangSpec, sym: &Symbol, new: &str) -> Result<Vec<Change>, String> {
+    let indent = indent_at(src, sym.start_byte).to_string();
+    let mut body = shape(new, &indent, lang.indent_is_syntax());
+    if body.trim().is_empty() {
+        return Err("insert_before needs a non-empty --new-source".into());
+    }
+    if comma_listed(lang, sym) && !body.trim_end().ends_with(',') {
+        body.push(',');
+    }
+    if !alone_before(src, sym.start_byte) {
+        let inline = body.strip_prefix(indent.as_str()).unwrap_or(&body).to_string();
+        return Ok(vec![Change::new(sym.start_byte, sym.start_byte, format!("{inline} "))]);
+    }
+    let at = line_start(src, sym.start_byte);
+    let gap = prev_line_is_blank(src, at) || spans_lines(sym);
+    Ok(vec![Change::new(at, at, format!("{body}\n{}", if gap { "\n" } else { "" }))])
+}
+
+fn insert_after(src: &str, lang: LangSpec, sym: &Symbol, new: &str) -> Result<Vec<Change>, String> {
+    let indent = indent_at(src, sym.start_byte).to_string();
+    let mut body = shape(new, &indent, lang.indent_is_syntax());
+    if body.trim().is_empty() {
+        return Err("insert_after needs a non-empty --new-source".into());
+    }
+    let b = src.as_bytes();
+    let end = sym.end_byte;
+    let mut probe = end;
+    while probe < b.len() && (b[probe] == b' ' || b[probe] == b'\t') {
+        probe += 1;
+    }
+    let terminated = probe < b.len() && (b[probe] == b',' || b[probe] == b';');
+    let after = if terminated { probe + 1 } else { end };
+    let mut changes = Vec::new();
+    if comma_listed(lang, sym) && !terminated {
+        changes.push(Change::new(end, end, ","));
+    }
+    if !line_tail_is_trivia(src, after) {
+        let inline = body.strip_prefix(indent.as_str()).unwrap_or(&body).to_string();
+        changes.push(Change::new(after, after, format!(" {inline}")));
+        return Ok(changes);
+    }
+    if comma_listed(lang, sym) && b.get(probe) == Some(&b',') && !body.trim_end().ends_with(',') {
+        body.push(',');
+    }
+    let at = line_end(src, after);
+    let gap = line_is_blank(src, next_line(src, end)) || spans_lines(sym);
+    changes.push(Change::new(at, at, format!("\n{}{body}", if gap { "\n" } else { "" })));
+    Ok(changes)
+}
+
+fn multi(src: &str, lang: LangSpec, op: Op, list: &str, new: Option<&str>) -> Result<Vec<Change>, String> {
+    let mut syms = Vec::new();
+    for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        syms.push(ast::resolve_path(src, lang, name).map_err(|e| format!("{e}. No partial edit applied"))?);
+    }
+    if syms.is_empty() {
+        return Err("symbols list is empty; nothing to edit".into());
+    }
+    syms.sort_by_key(|s| s.start_byte);
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for s in &syms {
+        match spans.last_mut() {
+            Some(last) if s.start_byte < last.1 => last.1 = last.1.max(s.end_byte),
+            _ => spans.push((s.start_byte, s.end_byte)),
         }
     }
-    end
+    let replacement = match op {
+        Op::Delete => None,
+        Op::Replace => Some(needs(new, "replace")?).filter(|t| !t.trim().is_empty()),
+        _ => return Err(format!("operation '{}' does not take --symbols (only replace and delete do)", op.name())),
+    };
+    let mut changes: Vec<Change> = Vec::new();
+    for (i, &(s, e)) in spans.iter().enumerate() {
+        match (i, replacement) {
+            (0, Some(text)) => changes.push(Change::new(s, e, shape_inline(text, indent_at(src, s), lang.indent_is_syntax()))),
+            _ => changes.push(Change::cut(delete_span(src, s, e))),
+        }
+    }
+    changes.sort_by_key(|c| c.start);
+    let mut merged: Vec<Change> = Vec::new();
+    for c in changes {
+        match merged.last_mut() {
+            Some(last) if c.start < last.end && last.text.is_empty() && c.text.is_empty() => last.end = last.end.max(c.end),
+            Some(last) if c.start < last.end => {
+                if c.end > last.end {
+                    let start = last.end;
+                    merged.push(Change::new(start, c.end, c.text));
+                }
+            }
+            _ => merged.push(c),
+        }
+    }
+    Ok(merged)
 }
 
-fn maybe_eat_blank_line(source: &str, end: usize) -> usize {
-    let mut j = end;
-    while j < source.len() && &source[j..j + 1] != "\n" {
-        let ch = &source[j..j + 1];
-        if ch != " " && ch != "\t" { return end; }
-        j += 1;
+fn report(path: &Path, op: Op, plan: Plan) -> ToolResult {
+    let lines = LineIndex::new(&plan.updated);
+    let edits: Vec<Value> = plan.ranges.iter().map(|&(s, e)| json!({
+        "start_line": lines.row(s),
+        "end_line": lines.last_row(s, e),
+    })).collect();
+    let meta = json!({ "edits": edits });
+    if plan.whole {
+        let msg = format!("{} whole file in {} ({} lines)", op.verb(), path.display(), line_count(&plan.updated));
+        return io::ok(msg, path, Some(meta));
     }
-    if source.get(end..end + 1) != Some("\n") {
-        return end;
-    }
-    let mut i = end + 1;
-    loop {
-        let mut k = i;
-        while k < source.len() && &source[k..k + 1] != "\n" {
-            let ch = &source[k..k + 1];
-            if ch != " " && ch != "\t" { return i; }
-            k += 1;
-        }
-        if k >= source.len() { return i; }
-        i = k + 1;
-    }
+    let head = match op {
+        Op::InsertBefore => format!("Inserted before {} in {}", plan.label, path.display()),
+        Op::InsertAfter => format!("Inserted after {} in {}", plan.label, path.display()),
+        Op::Delete => format!("Deleted {} from {}", plan.label, path.display()),
+        _ => format!("{} {} in {}", op.verb(), plan.label, path.display()),
+    };
+    let body = excerpt(&plan.updated, &plan.ranges);
+    let msg = if body.is_empty() { head } else { format!("{head}\n{}", body.trim_end()) };
+    io::ok(msg, path, Some(meta))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
-    use std::sync::atomic::AtomicUsize;
 
-    static SEQ: AtomicUsize = AtomicUsize::new(0);
-    fn tmp(suffix: &str) -> PathBuf {
-        crate::io::tmp(&SEQ, "code", suffix)
+    async fn edit(ext: &str, src: &str, args: Value) -> (ToolResult, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(format!("f.{ext}"));
+        fs::write(&p, src).unwrap();
+        let mut args = args;
+        args["file_path"] = json!(p.display().to_string());
+        let res = run(args).await;
+        let after = fs::read_to_string(&p).unwrap();
+        (res, after)
+    }
+
+    async fn ok(ext: &str, src: &str, args: Value) -> String {
+        let (res, after) = edit(ext, src, args).await;
+        assert!(!res.is_error, "edit failed: {}", res.output);
+        after
+    }
+
+    async fn refused(ext: &str, src: &str, args: Value) -> String {
+        let (res, after) = edit(ext, src, args).await;
+        assert!(res.is_error, "edit should fail, file became: {after}");
+        assert_eq!(after, src, "file must stay untouched");
+        res.output
     }
 
     #[tokio::test]
     async fn create_writes_and_validates() {
-        let p = tmp("rs");
-        let _ = fs::remove_file(&p);
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "create",
-            "new_source": "fn main() {}\n",
-        })).await;
-        assert!(!res.is_error, "create failed: {}", res.output);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("new/a.rs");
+        let res = run(json!({"file_path": p.display().to_string(), "operation": "create", "new_source": "fn main() {}\n"})).await;
+        assert!(!res.is_error, "{}", res.output);
         assert_eq!(fs::read_to_string(&p).unwrap(), "fn main() {}\n");
-        let _ = fs::remove_file(&p);
-    }
-
-    #[tokio::test]
-    async fn create_rejects_bad_syntax() {
-        let p = tmp("rs");
-        let _ = fs::remove_file(&p);
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "create",
-            "new_source": "fn x( { ;;",
-        })).await;
-        assert!(res.is_error, "should have rejected syntax error");
-        assert!(!p.exists(), "file should not have been written");
+        let again = run(json!({"file_path": p.display().to_string(), "operation": "create", "new_source": "x"})).await;
+        assert!(again.is_error && again.output.contains("already exists"));
+        let bad = dir.path().join("b.rs");
+        let res = run(json!({"file_path": bad.display().to_string(), "operation": "create", "new_source": "fn x( { ;;"})).await;
+        assert!(res.is_error && !bad.exists());
+        let bad_json = dir.path().join("c.json");
+        let res = run(json!({"file_path": bad_json.display().to_string(), "operation": "create", "new_source": "{oops"})).await;
+        assert!(res.is_error && !bad_json.exists());
     }
 
     #[tokio::test]
     async fn replace_symbol_scoped() {
-        let p = tmp("rs");
-        fs::write(&p, "fn alpha() -> u32 { 1 }\nfn beta() -> u32 { 2 }\n").unwrap();
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "replace",
-            "symbol": "alpha",
-            "new_source": "fn alpha() -> u32 { 99 }",
-        })).await;
-        assert!(!res.is_error, "replace failed: {}", res.output);
-        let updated = fs::read_to_string(&p).unwrap();
-        assert!(updated.contains("99"), "didn't replace alpha: {updated}");
-        assert!(updated.contains("fn beta"), "lost beta: {updated}");
-        let _ = fs::remove_file(&p);
+        let out = ok("rs", "fn alpha() -> u32 { 1 }\nfn beta() -> u32 { 2 }\n",
+            json!({"symbol": "alpha", "new_source": "fn alpha() -> u32 { 99 }"})).await;
+        assert_eq!(out, "fn alpha() -> u32 { 99 }\nfn beta() -> u32 { 2 }\n");
+    }
+
+    #[tokio::test]
+    async fn report_echoes_the_changed_lines() {
+        let (res, _) = edit("rs", "fn alpha() {}\nfn beta() {}\nfn gamma() {}\n",
+            json!({"symbol": "beta", "new_source": "fn beta() {\n    1;\n}"})).await;
+        let body: Vec<&str> = res.output.lines().skip(1).collect();
+        assert_eq!(body, vec!["1 | fn alpha() {}", "2 + fn beta() {", "3 +     1;", "4 + }", "5 | fn gamma() {}"]);
+        assert_eq!(res.metadata.unwrap()["edits"][0]["start_line"], 2);
+    }
+
+    #[tokio::test]
+    async fn insert_report_marks_only_new_lines() {
+        let (res, _) = edit("rs", "fn alpha() {}\nfn beta() {}\n",
+            json!({"operation": "insert_after", "symbol": "alpha", "new_source": "fn mid() {}"})).await;
+        let lines: Vec<&str> = res.output.lines().collect();
+        assert!(lines[0].starts_with("Inserted after symbol 'alpha' in "), "{}", res.output);
+        assert_eq!(&lines[1..], &["1 | fn alpha() {}", "2 + fn mid() {}", "3 | fn beta() {}"]);
     }
 
     #[tokio::test]
     async fn replace_whole_file_when_no_symbol() {
-        let p = tmp("rs");
-        fs::write(&p, "fn old() {}").unwrap();
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "replace",
-            "new_source": "fn brand_new() -> u32 { 42 }",
-        })).await;
-        assert!(!res.is_error, "whole-file replace failed: {}", res.output);
-        let updated = fs::read_to_string(&p).unwrap();
-        assert!(updated.contains("brand_new"));
-        assert!(!updated.contains("old"));
-        let _ = fs::remove_file(&p);
+        let out = ok("rs", "fn old() {}", json!({"new_source": "fn brand_new() -> u32 { 42 }"})).await;
+        assert_eq!(out, "fn brand_new() -> u32 { 42 }");
     }
 
     #[tokio::test]
-    async fn insert_after_anchor() {
-        let p = tmp("rs");
-        fs::write(&p, "fn alpha() {}\n").unwrap();
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "insert_after",
-            "symbol": "alpha",
-            "new_source": "fn beta() {}",
-        })).await;
-        assert!(!res.is_error, "insert_after failed: {}", res.output);
-        let updated = fs::read_to_string(&p).unwrap();
-        assert!(updated.contains("fn alpha"));
-        assert!(updated.contains("fn beta"));
-        let _ = fs::remove_file(&p);
+    async fn whole_file_replace_checks_text_past_the_old_end() {
+        let msg = refused("rs", "fn a() {}\n", json!({"new_source": "fn a() {}\nfn b() {}\nfn d() { let x = ; }\n"})).await;
+        assert!(msg.contains("line 3"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn inserts_are_syntax_checked() {
+        refused("rs", "fn alpha() {}\n", json!({"operation": "insert_after", "symbol": "alpha", "new_source": "fn broken( {"})).await;
+        refused("rs", "fn alpha() {}\n", json!({"operation": "insert_before", "symbol": "alpha", "new_source": "fn broken( {"})).await;
+    }
+
+    #[tokio::test]
+    async fn insert_after_lands_on_its_own_line() {
+        let out = ok("rs", "fn alpha() {}\n", json!({"operation": "insert_after", "symbol": "alpha", "new_source": "fn beta() {}"})).await;
+        assert_eq!(out, "fn alpha() {}\nfn beta() {}\n");
+        let out = ok("rs", "fn alpha() {\n    a();\n}\n\nfn omega() {}\n",
+            json!({"operation": "insert_after", "symbol": "alpha", "new_source": "fn beta() {\n    b();\n}"})).await;
+        assert_eq!(out, "fn alpha() {\n    a();\n}\n\nfn beta() {\n    b();\n}\n\nfn omega() {}\n");
+    }
+
+    #[tokio::test]
+    async fn insert_after_a_call_goes_after_its_statement() {
+        let out = ok("rs", "fn main() {\n    foo();\n    bar();\n}\n",
+            json!({"operation": "insert_after", "symbol": "main.call", "new_source": "drop_for(&x);"})).await;
+        assert_eq!(out, "fn main() {\n    foo();\n    drop_for(&x);\n    bar();\n}\n");
+    }
+
+    #[tokio::test]
+    async fn insert_field_mirrors_commas() {
+        let src = "struct R {\n    a: u8,\n    b: u8\n}\n";
+        assert_eq!(
+            ok("rs", src, json!({"operation": "insert_after", "symbol": "R.a", "new_source": "x: u8"})).await,
+            "struct R {\n    a: u8,\n    x: u8,\n    b: u8\n}\n"
+        );
+        assert_eq!(
+            ok("rs", src, json!({"operation": "insert_after", "symbol": "R.b", "new_source": "x: u8"})).await,
+            "struct R {\n    a: u8,\n    b: u8,\n    x: u8\n}\n"
+        );
+        assert_eq!(
+            ok("rs", src, json!({"operation": "insert_before", "symbol": "R.a", "new_source": "x: u8"})).await,
+            "struct R {\n    x: u8,\n    a: u8,\n    b: u8\n}\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn python_inserts_and_replaces_are_reindented() {
+        let src = "class A:\n    def foo(self):\n        return 1\n\n    def baz(self):\n        return 3\n";
+        assert_eq!(
+            ok("py", src, json!({"operation": "insert_after", "symbol": "A.foo", "new_source": "def bar(self):\n    return 2"})).await,
+            "class A:\n    def foo(self):\n        return 1\n\n    def bar(self):\n        return 2\n\n    def baz(self):\n        return 3\n"
+        );
+        assert_eq!(
+            ok("py", src, json!({"symbol": "A.foo", "new_source": "    def foo(self):\n        return 2"})).await,
+            "class A:\n    def foo(self):\n        return 2\n\n    def baz(self):\n        return 3\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn python_broken_indentation_is_refused() {
+        refused("py", "class A:\n    def foo(self):\n        return 1\n",
+            json!({"symbol": "A.foo", "new_source": "def foo(self):\nreturn 2"})).await;
     }
 
     #[tokio::test]
     async fn delete_symbol() {
-        let p = tmp("rs");
-        fs::write(&p, "fn alpha() {}\nfn beta() {}\n").unwrap();
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "delete",
-            "symbol": "alpha",
-        })).await;
-        assert!(!res.is_error, "delete failed: {}", res.output);
-        let updated = fs::read_to_string(&p).unwrap();
-        assert!(!updated.contains("fn alpha"));
-        assert!(updated.contains("fn beta"));
-        let _ = fs::remove_file(&p);
+        assert_eq!(ok("rs", "fn alpha() {}\nfn beta() {}\n", json!({"operation": "delete", "symbol": "alpha"})).await, "fn beta() {}\n");
+        assert_eq!(ok("rs", "fn alpha() {}\n\nfn beta() {}\n", json!({"operation": "delete", "symbol": "alpha"})).await, "fn beta() {}\n");
     }
 
     #[tokio::test]
-    async fn delete_multi_symbols_contiguous_run() {
-        let p = tmp("rs");
-        fs::write(&p, "fn alpha() {}\nfn beta() {}\nfn gamma() {}\n").unwrap();
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "delete",
-            "symbols": "alpha,beta",
-        })).await;
-        assert!(!res.is_error, "multi delete failed: {}", res.output);
-        let updated = fs::read_to_string(&p).unwrap();
-        assert!(!updated.contains("fn alpha"), "alpha left: {updated}");
-        assert!(!updated.contains("fn beta"), "beta left: {updated}");
-        assert!(updated.contains("fn gamma"), "lost gamma: {updated}");
-        let _ = fs::remove_file(&p);
+    async fn delete_takes_attached_docs_decorators_and_exports() {
+        assert_eq!(ok("rs", "/// Adds one.\nfn alpha(x: u32) -> u32 { x + 1 }\n\nfn beta() {}\n", json!({"operation": "delete", "symbol": "alpha"})).await, "fn beta() {}\n");
+        assert_eq!(ok("py", "@app.route(\"/admin\")\ndef admin():\n    return 1\n\ndef public():\n    return 2\n", json!({"operation": "delete", "symbol": "admin"})).await, "def public():\n    return 2\n");
+        assert_eq!(ok("js", "export function a() {}\nfunction b() {}\n", json!({"operation": "delete", "symbol": "a"})).await, "function b() {}\n");
     }
 
     #[tokio::test]
-    async fn delete_multi_rejects_missing_symbol_atomically() {
-        let p = tmp("rs");
-        fs::write(&p, "fn alpha() {}\nfn beta() {}\n").unwrap();
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "delete",
-            "symbols": "alpha,does_not_exist",
-        })).await;
-        assert!(res.is_error, "should reject missing symbol");
-        assert_eq!(fs::read_to_string(&p).unwrap(), "fn alpha() {}\nfn beta() {}\n",
-            "file must be untouched on partial resolution failure");
-        let _ = fs::remove_file(&p);
+    async fn go_delete_spares_group_siblings() {
+        assert_eq!(
+            ok("go", "package main\n\nconst (\n\tRed = iota\n\tGreen\n\tBlue\n)\n\nfunc main() {}\n", json!({"operation": "delete", "symbol": "Red"})).await,
+            "package main\n\nconst (\n\tGreen\n\tBlue\n)\n\nfunc main() {}\n"
+        );
     }
 
     #[tokio::test]
-    async fn replace_multi_symbols_contiguous_run() {
-        let p = tmp("rs");
-        fs::write(&p, "fn alpha() -> u32 { 1 }\nfn beta() -> u32 { 2 }\nfn gamma() -> u32 { 3 }\n").unwrap();
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "replace",
-            "symbols": "alpha,beta",
-            "new_source": "fn combined() -> u32 { 99 }",
-        })).await;
-        assert!(!res.is_error, "multi replace failed: {}", res.output);
-        let updated = fs::read_to_string(&p).unwrap();
-        assert!(updated.contains("fn combined"), "no combined: {updated}");
-        assert!(!updated.contains("fn alpha"), "alpha left: {updated}");
-        assert!(!updated.contains("fn beta"), "beta left: {updated}");
-        assert!(updated.contains("fn gamma"), "lost gamma: {updated}");
-        let _ = fs::remove_file(&p);
+    async fn delete_multi() {
+        assert_eq!(ok("rs", "fn alpha() {}\nfn beta() {}\nfn gamma() {}\n", json!({"operation": "delete", "symbols": "alpha,beta"})).await, "fn gamma() {}\n");
+        assert_eq!(ok("rs", "fn alpha() {}\nfn beta() {}\nfn gamma() {}\nfn delta() {}\n", json!({"operation": "delete", "symbols": "alpha,gamma"})).await, "fn beta() {}\nfn delta() {}\n");
+        refused("rs", "fn alpha() {}\nfn beta() {}\n", json!({"operation": "delete", "symbols": "alpha,does_not_exist"})).await;
+    }
+
+    #[tokio::test]
+    async fn replace_multi_swaps_the_first_and_drops_the_rest() {
+        let (res, out) = edit("rs", "fn alpha() -> u32 { 1 }\nfn beta() -> u32 { 2 }\nfn gamma() -> u32 { 3 }\n",
+            json!({"symbols": "alpha,beta", "new_source": "fn combined() -> u32 { 99 }"})).await;
+        assert_eq!(out, "fn combined() -> u32 { 99 }\nfn gamma() -> u32 { 3 }\n");
+        assert!(res.output.starts_with("Replaced symbols 'alpha,beta'"), "{}", res.output);
+        assert_eq!(
+            ok("rs", "fn alpha() -> u32 { 1 }\nfn beta() -> u32 { 2 }\nfn gamma() -> u32 { 3 }\n", json!({"symbols": "alpha,gamma", "new_source": "fn x() {}"})).await,
+            "fn x() {}\nfn beta() -> u32 { 2 }\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_names_reach_impls() {
+        assert_eq!(ok("rs", "struct Foo;\nimpl Foo { fn x(&self) {} }\n", json!({"operation": "delete", "symbol": "Foo#2"})).await, "struct Foo;\n");
+    }
+
+    #[tokio::test]
+    async fn otherwise_pins_the_final_else() {
+        assert_eq!(
+            ok("rs", "fn alpha(x: u32) {\n    if x == 1 { a(); } else if x == 2 { b(); } else { c(); }\n}\n", json!({"symbol": "alpha.when.otherwise#2", "new_source": "else { z(); }"})).await,
+            "fn alpha(x: u32) {\n    if x == 1 { a(); } else if x == 2 { b(); } else { z(); }\n}\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_ascii_on_the_line_is_safe() {
+        assert_eq!(ok("js", "const s = \"café\"; function f() {}\n", json!({"operation": "delete", "symbol": "f"})).await, "const s = \"café\";\n");
     }
 
     #[tokio::test]
     async fn rename_symbol_skips_comments_and_strings() {
-        let p = tmp("rs");
-        fs::write(&p, "fn alpha() {}\n// alpha in comment\nlet s = \"alpha in string\"\nfn beta() { alpha() }\n").unwrap();
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "rename",
-            "symbol": "alpha",
-            "new_name": "renamed_fn",
-        })).await;
-        assert!(!res.is_error, "rename failed: {}", res.output);
-        let updated = fs::read_to_string(&p).unwrap();
-        assert!(updated.contains("renamed_fn"), "should rename: {updated}");
-        assert!(updated.contains("// alpha in comment"), "should keep comment: {updated}");
-        assert!(updated.contains("alpha in string"), "should keep string: {updated}");
-        let _ = fs::remove_file(&p);
-    }
-
-    #[tokio::test]
-    async fn replace_rejects_when_result_breaks_syntax() {
-        let p = tmp("rs");
-        fs::write(&p, "fn alpha() {}\n").unwrap();
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "replace",
-            "symbol": "alpha",
-            "new_source": "fn alpha( { ;;",
-        })).await;
-        assert!(res.is_error, "should have rejected broken result");
-        assert!(fs::read_to_string(&p).unwrap().contains("fn alpha() {}"),
-            "original should be untouched");
-        let _ = fs::remove_file(&p);
+        assert_eq!(
+            ok("rs", "fn alpha() {}\n// alpha in comment\nconst S: &str = \"alpha in string\";\nfn beta() { alpha() }\n", json!({"operation": "rename", "symbol": "alpha", "new_name": "renamed_fn"})).await,
+            "fn renamed_fn() {}\n// alpha in comment\nconst S: &str = \"alpha in string\";\nfn beta() { renamed_fn() }\n"
+        );
     }
 
     #[tokio::test]
     async fn plain_name_replace_on_text() {
-        let p = tmp("md");
-        fs::write(&p, "# heading\n\ntext about hello world\n").unwrap();
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "replace",
-            "symbol": "hello",
-            "new_source": "salut",
-        })).await;
-        assert!(!res.is_error, "plain name on text should work: {}", res.output);
-        let s = fs::read_to_string(&p).unwrap();
-        assert!(s.contains("salut"), "swapped: {s}");
-        let _ = fs::remove_file(&p);
-    }
-
-    #[tokio::test]
-    async fn create_works_for_non_code() {
-        let p = tmp("json");
-        let _ = fs::remove_file(&p);
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "create",
-            "new_source": "{\"name\": \"x\"}\n",
-        })).await;
-        assert!(!res.is_error, "create failed: {}", res.output);
-        assert_eq!(fs::read_to_string(&p).unwrap(), "{\"name\": \"x\"}\n");
-        let _ = fs::remove_file(&p);
-    }
-
-    #[tokio::test]
-    async fn shape_replace_on_text() {
-        let p = tmp("env");
-        fs::write(&p, "DB_HOST=localhost\nDB_PORT=5432\n").unwrap();
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "replace",
-            "symbol": "slot DB_HOST",
-            "new_source": "production-db",
-        })).await;
-        assert!(!res.is_error, "shape replace failed: {}", res.output);
-        let s = fs::read_to_string(&p).unwrap();
-        assert!(s.contains("DB_HOST=production-db"), "swapped: {s}");
-        assert!(s.contains("DB_PORT"), "kept: {s}");
-        let _ = fs::remove_file(&p);
-    }
-
-    #[tokio::test]
-    async fn shape_delete_leaves_rest() {
-        let p = tmp("md");
-        fs::write(&p, "# Old Title\n\n## Section\n\nContent here.\n").unwrap();
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "delete",
-            "symbol": "slot ## Section",
-        })).await;
-        assert!(!res.is_error, "shape delete failed: {}", res.output);
-        let s = fs::read_to_string(&p).unwrap();
-        assert!(!s.contains("## Section"), "section gone: {s}");
-        assert!(s.contains("# Old Title"), "title kept: {s}");
-        let _ = fs::remove_file(&p);
+        assert_eq!(ok("md", "# heading\n\ntext about hello world\n", json!({"symbol": "hello", "new_source": "salut"})).await, "# heading\n\ntext about salut world\n");
     }
 
     #[tokio::test]
     async fn shape_edit_on_code_is_reparsed() {
-        let p = tmp("rs");
-        fs::write(&p, "fn alpha() {}\n").unwrap();
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "replace",
-            "symbol": "token alpha",
-            "new_source": "beta",
-        })).await;
-        assert!(!res.is_error, "shape edit on code should work: {}", res.output);
-        assert!(fs::read_to_string(&p).unwrap().contains("fn beta"),
-            "should have renamed: {}", fs::read_to_string(&p).unwrap());
-        let res_bad = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "replace",
-            "symbol": "statement fn beta",
-            "new_source": "this is not rust ((",
-        })).await;
-        assert!(res_bad.is_error, "broken shape edit on code must be rejected");
-        assert!(fs::read_to_string(&p).unwrap().contains("fn beta"),
-            "file untouched after rejected edit");
-        let _ = fs::remove_file(&p);
-    }
-
-    #[tokio::test]
-    async fn shape_empty_string_deletes() {
-        let p = tmp("txt");
-        fs::write(&p, "host = localhost\nport = 3000\n").unwrap();
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "replace",
-            "symbol": "token localhost",
-            "new_source": "",
-        })).await;
-        assert!(!res.is_error, "empty replace failed: {}", res.output);
-        let s = fs::read_to_string(&p).unwrap();
-        assert!(!s.contains("localhost"), "gone: {s}");
-        assert!(s.contains("port"), "kept: {s}");
-        let _ = fs::remove_file(&p);
-    }
-
-    #[tokio::test]
-    async fn replace_sub_symbol_body() {
-        let p = tmp("rs");
-        fs::write(&p, "fn alpha() {\n    let x = 1;\n}\nfn beta() {}\n").unwrap();
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "replace",
-            "symbol": "alpha.body",
-            "new_source": "{ let y = 42; }",
-        })).await;
-        assert!(!res.is_error, "sub-symbol replace failed: {}", res.output);
-        let updated = fs::read_to_string(&p).unwrap();
-        assert!(updated.contains("y = 42"), "didn't replace body: {updated}");
-        assert!(updated.contains("fn alpha"), "lost alpha signature: {updated}");
-        assert!(updated.contains("fn beta"), "lost beta: {updated}");
-        let _ = fs::remove_file(&p);
+        assert_eq!(ok("rs", "fn alpha() {}\n", json!({"symbol": "token alpha", "new_source": "beta"})).await, "fn beta() {}\n");
+        refused("rs", "fn beta() {}\n", json!({"symbol": "statement fn beta", "new_source": "this is not rust (("})).await;
     }
 
     #[tokio::test]
     async fn imports_symbol_replace() {
-        let p = tmp("rs");
-        fs::write(&p, "use std::fs;\nuse std::io;\n\nfn alpha() {}\n").unwrap();
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "replace",
-            "symbol": "imports",
-            "new_source": "use std::path::PathBuf;\nuse std::collections::HashMap;",
-        })).await;
-        assert!(!res.is_error, "imports replace failed: {}", res.output);
-        let updated = fs::read_to_string(&p).unwrap();
-        assert!(updated.contains("PathBuf"));
-        assert!(updated.contains("HashMap"));
-        assert!(!updated.contains("std::fs"));
-        assert!(updated.contains("fn alpha"));
-        let _ = fs::remove_file(&p);
+        assert_eq!(
+            ok("rs", "use std::fs;\nuse std::io;\n\nfn alpha() {}\n", json!({"symbol": "imports", "new_source": "use std::path::PathBuf;\nuse std::collections::HashMap;"})).await,
+            "use std::path::PathBuf;\nuse std::collections::HashMap;\n\nfn alpha() {}\n"
+        );
     }
 
     #[tokio::test]
-    async fn delete_multi_non_contiguous_sites() {
-        let p = tmp("rs");
-        fs::write(&p, "fn alpha() {}\nfn beta() {}\nfn gamma() {}\nfn delta() {}\n").unwrap();
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "delete",
-            "symbols": "alpha,gamma",
-        })).await;
-        assert!(!res.is_error, "non-contiguous delete failed: {}", res.output);
-        let updated = fs::read_to_string(&p).unwrap();
-        assert!(!updated.contains("fn alpha"), "alpha left: {updated}");
-        assert!(updated.contains("fn beta"), "lost beta: {updated}");
-        assert!(!updated.contains("fn gamma"), "gamma left: {updated}");
-        assert!(updated.contains("fn delta"), "lost delta: {updated}");
-        let _ = fs::remove_file(&p);
-    }
-
-    #[tokio::test]
-    async fn replace_multi_non_contiguous_sites() {
-        let p = tmp("rs");
-        fs::write(&p, "fn alpha() -> u32 { 1 }\nfn beta() -> u32 { 2 }\nfn gamma() -> u32 { 3 }\n").unwrap();
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "replace",
-            "symbols": "alpha,gamma",
-            "new_source": "fn x() {}",
-        })).await;
-        assert!(!res.is_error, "non-contiguous replace failed: {}", res.output);
-        let updated = fs::read_to_string(&p).unwrap();
-        assert!(updated.contains("fn x"), "no x: {updated}");
-        assert!(!updated.contains("fn alpha"), "alpha left: {updated}");
-        assert!(updated.contains("fn beta"), "lost beta: {updated}");
-        assert!(!updated.contains("fn gamma"), "gamma left: {updated}");
-        let _ = fs::remove_file(&p);
-    }
-
-    #[tokio::test]
-    async fn delete_does_not_eat_shared_line() {
-        let p = tmp("rs");
-        fs::write(&p, "fn alpha() {} fn beta() {}\nfn gamma() {}\n").unwrap();
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "delete",
-            "symbol": "alpha",
-        })).await;
-        assert!(!res.is_error, "delete failed: {}", res.output);
-        let updated = fs::read_to_string(&p).unwrap();
-        assert!(updated.contains("fn beta"), "beta lost: {updated}");
-        assert!(updated.contains("fn gamma"), "gamma lost: {updated}");
-        let _ = fs::remove_file(&p);
-    }
-
-    #[tokio::test]
-    async fn delete_eats_surely_blank_line() {
-        let p = tmp("rs");
-        fs::write(&p, "fn alpha() {}\n\nfn beta() {}\n").unwrap();
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "delete",
-            "symbol": "alpha",
-        })).await;
-        assert!(!res.is_error, "delete failed: {}", res.output);
-        let updated = fs::read_to_string(&p).unwrap();
-        assert!(!updated.starts_with("\n"), "dangling blank line: {updated:?}");
-        assert!(updated.contains("fn beta"), "beta lost: {updated}");
-        let _ = fs::remove_file(&p);
+    async fn struct_fields() {
+        let src = "struct Record {\n    ts: u64,\n    c_us: u64,\n    reference: Option<String>,\n}\n";
+        assert_eq!(ok("rs", src, json!({"symbol": "Record.reference", "new_source": "reference: Option<u8>"})).await,
+            "struct Record {\n    ts: u64,\n    c_us: u64,\n    reference: Option<u8>,\n}\n");
+        assert_eq!(ok("rs", src, json!({"operation": "delete", "symbol": "Record.ts"})).await,
+            "struct Record {\n    c_us: u64,\n    reference: Option<String>,\n}\n");
     }
 
     #[tokio::test]
     async fn delete_ignores_unrelated_preexisting_error() {
-        let p = tmp("rs");
-        fs::write(&p, "pub const PRODUCT_NAME: &str = \"x\";\n\nunsafe extern \"C\" {\n    #[link_name = \"getuid\"]\n    safe fn getuid() -> u32;\n}\n").unwrap();
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "delete",
-            "symbol": "PRODUCT_NAME",
-        })).await;
-        assert!(!res.is_error, "should delete PRODUCT_NAME despite safe fn: {}", res.output);
-        let updated = fs::read_to_string(&p).unwrap();
-        assert!(!updated.contains("PRODUCT_NAME"), "PRODUCT_NAME left: {updated}");
-        let _ = fs::remove_file(&p);
+        let src = "pub const PRODUCT_NAME: &str = \"x\";\n\nunsafe extern \"C\" {\n    #[link_name = \"getuid\"]\n    safe fn getuid() -> u32;\n}\n";
+        let out = ok("rs", src, json!({"operation": "delete", "symbol": "PRODUCT_NAME"})).await;
+        assert!(!out.contains("PRODUCT_NAME"), "{out}");
     }
 
     #[tokio::test]
-    async fn replace_struct_field_symbol() {
-        let p = tmp("rs");
-        fs::write(&p, "struct Record {\n    ts: u64,\n    reference: Option<String>,\n}\n").unwrap();
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "replace",
-            "symbol": "Record.reference",
-            "new_source": "reference: Option<u8>",
-        })).await;
-        assert!(!res.is_error, "field replace failed: {}", res.output);
-        let updated = fs::read_to_string(&p).unwrap();
-        assert!(updated.contains("reference: Option<u8>"), "not replaced: {updated}");
-        assert!(updated.contains("ts: u64"), "lost sibling: {updated}");
-        let _ = fs::remove_file(&p);
+    async fn prose_rename_follows_forms_and_scope() {
+        let src = "# Groves\n\nA grove keeps a stamp.\n\n## Old\n\nThe groves' keeper.\n";
+        let (res, out) = edit("md", src, json!({"operation": "rename", "symbol": "grove", "new_name": "orchard"})).await;
+        assert!(!res.is_error, "{}", res.output);
+        assert_eq!(out, "# Orchards\n\nAn orchard keeps a stamp.\n\n## Old\n\nThe orchards' keeper.\n");
+        assert!(res.output.contains("(3 occurrence(s): Groves ×1, grove ×1, groves' ×1)"), "{}", res.output);
+        let scoped = ok("md", src, json!({"operation": "rename", "symbol": "Old.grove", "new_name": "orchard"})).await;
+        assert_eq!(scoped, "# Groves\n\nA grove keeps a stamp.\n\n## Old\n\nThe orchards' keeper.\n");
     }
 
     #[tokio::test]
-    async fn delete_struct_field_does_not_dangle_comma() {
-        let p = tmp("rs");
-        fs::write(&p, "struct Record {\n    ts: u64,\n    c_us: u64,\n    reference: Option<String>,\n}\n").unwrap();
-        let res = run(json!({
-            "file_path": p.display().to_string(),
-            "operation": "delete",
-            "symbol": "Record.ts",
-        })).await;
-        assert!(!res.is_error, "field delete failed: {}", res.output);
-        let updated = fs::read_to_string(&p).unwrap();
-        assert!(!updated.contains("ts: u64"), "ts left: {updated}");
-        assert!(updated.contains("c_us: u64"), "lost c_us: {updated}");
-        assert!(updated.contains("reference: Option<String>"), "lost reference: {updated}");
-        let _ = fs::remove_file(&p);
+    async fn rename_across_docs_when_no_code_defines_it() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.md"), "Each grove is small.\n").unwrap();
+        fs::write(dir.path().join("b.txt"), "Groves grow.\n").unwrap();
+        fs::write(dir.path().join("c.rs"), "fn grove() {}\n").unwrap();
+        let res = run(json!({"file_path": dir.path().join("*.md").display().to_string(), "operation": "rename", "symbol": "grove", "new_name": "orchard"})).await;
+        assert!(!res.is_error, "{}", res.output);
+        assert_eq!(fs::read_to_string(dir.path().join("a.md")).unwrap(), "Each orchard is small.\n");
+        let res = run(json!({"file_path": dir.path().display().to_string(), "operation": "rename", "symbol": "grove", "new_name": "orchard"})).await;
+        assert!(!res.is_error, "{}", res.output);
+        assert_eq!(fs::read_to_string(dir.path().join("c.rs")).unwrap(), "fn orchard() {}\n");
+        assert_eq!(fs::read_to_string(dir.path().join("b.txt")).unwrap(), "Groves grow.\n");
+    }
+
+    #[tokio::test]
+    async fn writes_refuse_globs() {
+        let res = run(json!({"file_path": "/nowhere/*.rs", "symbol": "a", "new_source": "x"})).await;
+        assert!(res.is_error && res.output.contains("globs are for read, rename and rewrite"), "{}", res.output);
+    }
+
+    #[tokio::test]
+    async fn rename_across_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("shapes.rs"), "pub struct Square;\n").unwrap();
+        fs::write(dir.path().join("main.rs"), "use crate::shapes::Square;\nfn main() { let _s = Square; }\n").unwrap();
+        let res = run(json!({"file_path": dir.path().display().to_string(), "operation": "rename", "symbol": "Square", "new_name": "Box2"})).await;
+        assert!(!res.is_error, "{}", res.output);
+        assert!(res.output.starts_with("Renamed 'Square' to 'Box2' (3 occurrence(s) across 2 files)"), "{}", res.output);
+        assert_eq!(fs::read_to_string(dir.path().join("shapes.rs")).unwrap(), "pub struct Box2;\n");
+        assert_eq!(fs::read_to_string(dir.path().join("main.rs")).unwrap(), "use crate::shapes::Box2;\nfn main() { let _s = Box2; }\n");
     }
 }

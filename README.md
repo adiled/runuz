@@ -24,12 +24,6 @@ runuz --help
 
 To learn more, see `man runuz`.
 
-## Use as a hum hive (experimental)
-
-If you run hum, ship [`hive/`](hive/)'s `Orchfile` and run
-`hum hive install <target>` to build `runuz-hive` and register the bee
-with orchd. See [`hive/README.md`](hive/README.md).
-
 ## Supported files
 
 - [x] Rust (`rs`)
@@ -38,7 +32,16 @@ with orchd. See [`hive/README.md`](hive/README.md).
 - [x] JavaScript (`js`, `jsx`, `mjs`, `cjs`)
 - [x] TypeScript (`ts`)
 - [x] TSX (`tsx`)
+- [x] C (`c`)
+- [x] C++ (`cc`, `cpp`, `cxx`, `h`, `hpp`)
+- [x] Java (`java`)
+- [x] Ruby (`rb`)
+- [x] Zig (`zig`)
+- [x] Bash (`sh`, `bash`)
+- [x] HTML (`html`, `htm`, `xhtml`)
+- [x] XML (`xml`, `svg`, `xsl`)
 - [x] Structured files (`json`, `yaml`, `toml`, `env`)
+- [x] English prose (`md`, `txt`): sections, paragraphs, list items, sentences; renames follow word forms
 - [x] All text files
 
 ## License
