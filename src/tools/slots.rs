@@ -15,6 +15,19 @@ pub(crate) enum Format {
     Markdown,
 }
 
+impl Format {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Format::Json => "json",
+            Format::Jsonc => "jsonc",
+            Format::Toml => "toml",
+            Format::Yaml => "yaml",
+            Format::Env => "env",
+            Format::Markdown => "markdown",
+        }
+    }
+}
+
 pub(crate) fn format_of(path: &Path) -> Option<Format> {
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
     let base = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -79,7 +92,7 @@ pub(crate) fn validate(format: Format, source: &str) -> Result<(), String> {
         Format::Json => serde_json::from_str::<serde_json::Value>(source).map(|_| ()).map_err(|e| format!("invalid JSON: {e}")),
         Format::Jsonc => json_entries(source, true).map(|_| ()),
         Format::Toml => Document::parse(source).map(|_| ()).map_err(|e| format!("invalid TOML: {}", e.to_string().trim())),
-        Format::Yaml => yaml_rust::YamlLoader::load_from_str(source).map(|_| ()).map_err(|e| format!("invalid YAML: {e}")),
+        Format::Yaml => yaml_rust2::YamlLoader::load_from_str(source).map(|_| ()).map_err(|e| format!("invalid YAML: {e}")),
         Format::Env | Format::Markdown => Ok(()),
     }
 }

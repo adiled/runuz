@@ -34,7 +34,7 @@ pub(crate) fn resolve_subpath<'tree>(
             let at = if walked.is_empty() { "the symbol".to_string() } else { walked.join(".") };
             match seg.alias.as_str() {
                 "body" if seg.occurrence > 1 => "body has no #N; reach alternate branches with otherwise#N".to_string(),
-                "try" if lang == LangSpec::Rust => "try is not addressable in Rust; the ? operator has no scope".to_string(),
+                "try" if matches!(lang, LangSpec::Rust | LangSpec::Zig | LangSpec::C) => format!("try is not addressable in {}; it has no block construct", lang.name()),
                 _ => format!("no {label} under {at} ({})", node.kind()),
             }
         })?;
@@ -66,7 +66,7 @@ fn resolve_body<'tree>(node: Node<'tree>, lang: LangSpec) -> Option<Node<'tree>>
     node.children(&mut cur).find(|c| types.contains(c.kind()))
 }
 
-const IF_KINDS: &[&str] = &["if_expression", "if_statement"];
+const IF_KINDS: &[&str] = &["if_expression", "if_statement", "if", "elsif", "unless"];
 
 fn alternatives<'tree>(node: Node<'tree>) -> Vec<Node<'tree>> {
     let mut cur = node.walk();
@@ -90,7 +90,7 @@ fn alternatives<'tree>(node: Node<'tree>) -> Vec<Node<'tree>> {
     }
     let catch_types: HashSet<&'static str> = [
         "catch_clause", "except_clause", "except_group_clause", "else_clause",
-        "finally_clause", "rescue", "catch_block", "catch", "handler",
+        "finally_clause", "rescue", "ensure", "catch_block", "catch", "handler",
     ].into_iter().collect();
     let mut c = node.walk();
     let found: Vec<Node<'tree>> = node.children(&mut c).filter(|n| catch_types.contains(n.kind())).collect();
@@ -129,6 +129,10 @@ fn block_types(lang: LangSpec) -> HashSet<&'static str> {
         LangSpec::JavaScript | LangSpec::TypeScript | LangSpec::Tsx =>
             ["statement_block", "class_body"].into_iter().collect(),
         LangSpec::Xml | LangSpec::Html => HashSet::new(),
+        LangSpec::C | LangSpec::Cpp => ["compound_statement", "field_declaration_list", "declaration_list"].into_iter().collect(),
+        LangSpec::Java => ["block", "class_body", "constructor_body", "interface_body", "enum_body"].into_iter().collect(),
+        LangSpec::Ruby => ["body_statement", "then", "do", "block_body"].into_iter().collect(),
+        LangSpec::Zig => ["block", "block_expression", "struct_declaration"].into_iter().collect(),
     }
 }
 
@@ -149,7 +153,6 @@ fn alias_types(alias: &str, lang: LangSpec) -> Option<HashSet<&'static str>> {
         ("try", LangSpec::Python) => &["try_statement"],
         ("try", LangSpec::JavaScript) | ("try", LangSpec::TypeScript) | ("try", LangSpec::Tsx)
             => &["try_statement"],
-        ("try", _) => return None,
 
         ("return", LangSpec::Rust)   => &["return_expression"],
         ("return", LangSpec::Python) => &["return_statement"],
@@ -162,6 +165,25 @@ fn alias_types(alias: &str, lang: LangSpec) -> Option<HashSet<&'static str>> {
         ("call", LangSpec::Go)     => &["call_expression"],
         ("call", LangSpec::JavaScript) | ("call", LangSpec::TypeScript) | ("call", LangSpec::Tsx)
             => &["call_expression"],
+
+        ("when", LangSpec::C | LangSpec::Cpp | LangSpec::Java) => &["if_statement"],
+        ("when", LangSpec::Ruby) => &["if", "unless", "if_modifier", "unless_modifier"],
+        ("when", LangSpec::Zig) => &["if_statement", "if_expression"],
+        ("loop", LangSpec::C) => &["for_statement", "while_statement", "do_statement"],
+        ("loop", LangSpec::Cpp) => &["for_statement", "for_range_loop", "while_statement", "do_statement"],
+        ("loop", LangSpec::Java) => &["for_statement", "enhanced_for_statement", "while_statement", "do_statement"],
+        ("loop", LangSpec::Ruby) => &["while", "until", "for", "while_modifier", "until_modifier"],
+        ("loop", LangSpec::Zig) => &["for_statement", "while_statement", "for_expression", "while_expression"],
+        ("try", LangSpec::Cpp) => &["try_statement"],
+        ("try", LangSpec::Java) => &["try_statement", "try_with_resources_statement"],
+        ("try", LangSpec::Ruby) => &["begin"],
+        ("return", LangSpec::C | LangSpec::Cpp | LangSpec::Java) => &["return_statement"],
+        ("return", LangSpec::Ruby) => &["return"],
+        ("return", LangSpec::Zig) => &["return_expression"],
+        ("call", LangSpec::C | LangSpec::Cpp | LangSpec::Zig) => &["call_expression"],
+        ("call", LangSpec::Java) => &["method_invocation", "object_creation_expression"],
+        ("call", LangSpec::Ruby) => &["call"],
+        ("try", _) => return None,
 
         _ => return None,
     };

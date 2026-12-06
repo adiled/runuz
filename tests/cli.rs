@@ -62,7 +62,39 @@ fn read_query_fuzzy() {
 fn read_missing_file_errors() {
     let (ok, _, stderr) = runuz(&["read", "--file-path", "/nonexistent/file.rs"]);
     assert!(!ok, "read missing file should fail");
-    assert!(stderr.contains("No files resolved") || stderr.contains("not found"), "should mention missing: {stderr}");
+    assert!(stderr.contains("No file or directory at '/nonexistent/file.rs'"), "should mention missing: {stderr}");
+    assert!(stderr.contains("Nothing along that path exists"), "{stderr}");
+}
+
+#[test]
+fn read_missing_file_points_at_the_real_one() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("ids/src")).unwrap();
+    std::fs::write(dir.path().join("ids/src/lib.rs"), "fn a() {}\n").unwrap();
+    let wrong = dir.path().join("hives/rust/ids/src/lib.rs");
+    let (ok, _, stderr) = runuz(&["read", "--file-path", wrong.to_str().unwrap()]);
+    assert!(!ok);
+    assert!(stderr.contains("holds: ids/"), "{stderr}");
+    assert!(stderr.contains("ids/src/lib.rs"), "{stderr}");
+}
+
+#[test]
+fn read_symbol_is_numbered_with_its_container() {
+    let f = tmp_file("struct S;\nimpl S {\n    fn a(&self) {\n        b();\n    }\n}\n", "rs");
+    let (ok, stdout, stderr) = runuz(&["read", "--file-path", f.path().to_str().unwrap(), "--symbol", "S.a"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("within: impl S L2-L6"), "{stdout}");
+    assert!(stdout.contains("3 |     fn a(&self) {\n4 |         b();\n5 |     }\n"), "{stdout}");
+}
+
+#[test]
+fn read_config_has_an_outline_and_query() {
+    let f = tmp_file("[package]\nname = \"x\"\n\n[dependencies]\nserde = { version = \"1\" }\n", "toml");
+    let (ok, stdout, _) = runuz(&["read", "--file-path", f.path().to_str().unwrap()]);
+    assert!(ok);
+    assert!(stdout.contains("table [package] L1-L3\n  key name L2\ntable [dependencies] L4-L5\n  key serde L5\n    key version L5\n"), "{stdout}");
+    let (ok, stdout, _) = runuz(&["read", "--file-path", f.path().to_str().unwrap(), "--query", "version"]);
+    assert!(ok && stdout.contains("key dependencies.serde.version L5"), "{stdout}");
 }
 
 #[test]

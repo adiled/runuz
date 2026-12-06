@@ -22,7 +22,7 @@ libc = "0.2"
 mime_guess = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
-yaml-rust = "0.4"
+yaml-rust2 = "0.10"
 
 tree-sitter = "0.26"
 tree-sitter-rust = "0.24"
@@ -32,6 +32,11 @@ tree-sitter-python = "0.25"
 tree-sitter-go = "0.25"
 tree-sitter-html = "0.23"
 tree-sitter-xml = "0.7"
+tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-java = "0.23"
+tree-sitter-ruby = "0.23"
+tree-sitter-zig = "1.1"
 
 [dev-dependencies]
 tempfile = "3"

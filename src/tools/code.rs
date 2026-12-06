@@ -9,7 +9,7 @@ use crate::layout::{alone_before, excerpt, indent_at, line_end, line_is_blank, l
 use crate::tools::edit::{apply, delete_span, line_tail_is_trivia, triples, Change, Op};
 use crate::tools::slots::{self, Format};
 use crate::tools::text::{self, Address};
-use crate::tools::rename;
+use crate::tools::{read, rename};
 use crate::ToolResult;
 
 #[derive(Deserialize)]
@@ -51,10 +51,14 @@ pub async fn run(args: Value) -> ToolResult {
         Ok(op) => op,
         Err(e) => return ToolResult::error(e),
     };
-    if !path.exists() && args.file_path.contains(['*', '?', '[']) {
+    let many = path.is_dir() || (!path.exists() && read::is_glob(&args.file_path));
+    if many && op == Op::Rename {
+        return rename_many(&args);
+    }
+    if many {
         return ToolResult::error(format!(
-            "writes take one file path; '{}' looks like a glob. Globs are for read",
-            args.file_path
+            "{} takes one file path; '{}' is a {}. Directories and globs are for read, rename and rewrite",
+            op.name(), args.file_path, if path.is_dir() { "directory" } else { "glob" }
         ));
     }
     let lang = ast::detect_language(&path);
@@ -66,6 +70,100 @@ pub async fn run(args: Value) -> ToolResult {
         Ok(plan) => report(&path, op, plan),
         Err(e) => ToolResult::error(e),
     }
+}
+
+pub(crate) struct Planned {
+    pub path: PathBuf,
+    pub original: String,
+    pub updated: String,
+    pub ranges: Vec<(usize, usize)>,
+    pub count: usize,
+}
+
+pub(crate) fn code_files(raw: &str) -> Result<Vec<(PathBuf, String, LangSpec)>, String> {
+    let targets = read::resolve_targets(raw);
+    if targets.is_empty() {
+        return Err(read::missing_path(raw));
+    }
+    let files: Vec<(PathBuf, String, LangSpec)> = targets.into_iter()
+        .filter_map(|p| {
+            let lang = ast::detect_language(&p)?;
+            let src = std::fs::read_to_string(&p).ok()?;
+            Some((p, src, lang))
+        })
+        .collect();
+    if files.is_empty() {
+        return Err(format!("no code files under '{raw}'"));
+    }
+    Ok(files)
+}
+
+pub(crate) fn plan_files(
+    files: &[(PathBuf, String, LangSpec)], planned: Vec<(usize, Vec<Change>)>,
+) -> Result<Vec<Planned>, String> {
+    let mut out = Vec::new();
+    for (i, mut changes) in planned {
+        let (path, original, lang) = &files[i];
+        let count = changes.len();
+        let (updated, ranges) = apply(original, &mut changes)?;
+        ast::validate_edited(original, &updated, *lang, &triples(&changes))
+            .map_err(|m| format!("{}: rejected - {m}; nothing written", path.display()))?;
+        out.push(Planned { path: path.clone(), original: original.clone(), updated, ranges, count });
+    }
+    Ok(out)
+}
+
+pub(crate) fn write_files(planned: &[Planned]) -> Result<(), String> {
+    for (n, p) in planned.iter().enumerate() {
+        io::rewrite(&p.path, |current| {
+            if current == p.original {
+                Ok((p.updated.clone(), ()))
+            } else {
+                Err(format!(
+                    "{} changed while the edit was planned; {n} file(s) before it were written",
+                    p.path.display()
+                ))
+            }
+        })?;
+    }
+    Ok(())
+}
+
+pub(crate) fn report_files(head: String, planned: &[Planned]) -> ToolResult {
+    let mut out = head;
+    let mut files = Vec::new();
+    for p in planned {
+        out.push_str(&format!("\n\n{} ({} change(s))\n", p.path.display(), p.count));
+        out.push_str(excerpt(&p.updated, &p.ranges).trim_end());
+        let lines = LineIndex::new(&p.updated);
+        files.push(json!({
+            "path": p.path.display().to_string(),
+            "edits": p.ranges.iter().map(|&(s, e)| json!({"start_line": lines.row(s), "end_line": lines.last_row(s, e)})).collect::<Vec<_>>(),
+        }));
+    }
+    ToolResult {
+        output: out,
+        title: None,
+        metadata: Some(json!({ "files": files })),
+        is_error: false,
+    }
+}
+
+fn rename_many(args: &Args) -> ToolResult {
+    let (Some(symbol), Some(new_name)) = (args.symbol.as_deref(), args.new_name.as_deref()) else {
+        return ToolResult::error("rename needs --symbol and --new-name");
+    };
+    let result = code_files(&args.file_path)
+        .and_then(|files| {
+            let planned = rename::plan_project(&files, symbol, new_name)?;
+            let label = rename::project_label(symbol, new_name, &planned);
+            Ok((plan_files(&files, planned)?, label))
+        })
+        .and_then(|(planned, label)| {
+            write_files(&planned)?;
+            Ok(report_files(format!("Renamed {label}"), &planned))
+        });
+    result.unwrap_or_else(ToolResult::error)
 }
 
 fn create(path: &Path, new_source: Option<&str>) -> ToolResult {
@@ -557,6 +655,18 @@ mod tests {
     #[tokio::test]
     async fn writes_refuse_globs() {
         let res = run(json!({"file_path": "/nowhere/*.rs", "symbol": "a", "new_source": "x"})).await;
-        assert!(res.is_error && res.output.contains("Globs are for read"), "{}", res.output);
+        assert!(res.is_error && res.output.contains("globs are for read, rename and rewrite"), "{}", res.output);
+    }
+
+    #[tokio::test]
+    async fn rename_across_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("shapes.rs"), "pub struct Square;\n").unwrap();
+        fs::write(dir.path().join("main.rs"), "use crate::shapes::Square;\nfn main() { let _s = Square; }\n").unwrap();
+        let res = run(json!({"file_path": dir.path().display().to_string(), "operation": "rename", "symbol": "Square", "new_name": "Box2"})).await;
+        assert!(!res.is_error, "{}", res.output);
+        assert!(res.output.starts_with("Renamed 'Square' to 'Box2' (3 occurrence(s) across 2 files)"), "{}", res.output);
+        assert_eq!(fs::read_to_string(dir.path().join("shapes.rs")).unwrap(), "pub struct Box2;\n");
+        assert_eq!(fs::read_to_string(dir.path().join("main.rs")).unwrap(), "use crate::shapes::Box2;\nfn main() { let _s = Box2; }\n");
     }
 }

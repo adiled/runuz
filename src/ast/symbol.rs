@@ -8,6 +8,7 @@ pub(crate) struct Symbol {
     pub end_row: usize,
     pub node_start: usize,
     pub node_end: usize,
+    pub owner: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -24,6 +25,7 @@ pub(crate) enum SymbolKind {
     Imports,
     Field,
     Element,
+    Test,
     #[default]
     Other,
 }
@@ -44,6 +46,7 @@ impl SymbolKind {
             "imports" => SymbolKind::Imports,
             "field" => SymbolKind::Field,
             "element" => SymbolKind::Element,
+            "test" => SymbolKind::Test,
             _ => SymbolKind::Other,
         }
     }
@@ -62,6 +65,7 @@ impl SymbolKind {
             SymbolKind::Imports  => "imports",
             SymbolKind::Field    => "field",
             SymbolKind::Element  => "element",
+            SymbolKind::Test     => "test",
             SymbolKind::Other    => "?",
         }
     }
@@ -69,14 +73,22 @@ impl SymbolKind {
 
 impl SymbolKind {
     pub(crate) fn is_container(self) -> bool {
-        matches!(self, SymbolKind::Class | SymbolKind::Impl | SymbolKind::Enum)
+        matches!(self, SymbolKind::Class | SymbolKind::Impl | SymbolKind::Enum | SymbolKind::Type)
+    }
+
+    pub(crate) fn rank(self) -> u8 {
+        match self {
+            SymbolKind::Other => 0,
+            SymbolKind::Var | SymbolKind::Const => 1,
+            _ => 2,
+        }
     }
 
     pub(crate) fn is_definition(self) -> bool {
         matches!(
             self,
             SymbolKind::Function | SymbolKind::Method | SymbolKind::Class | SymbolKind::Impl
-                | SymbolKind::Enum | SymbolKind::Module | SymbolKind::Type | SymbolKind::Element
+                | SymbolKind::Enum | SymbolKind::Module | SymbolKind::Type | SymbolKind::Element | SymbolKind::Test
         )
     }
 }

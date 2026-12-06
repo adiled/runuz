@@ -10,6 +10,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::ast;
+use crate::layout::{numbered, LineIndex};
+use crate::tools::slots;
 use crate::tools::text as text_scope;
 
 const MAX_DEPTH: usize = 8;
@@ -53,9 +55,7 @@ pub async fn run(args: Value) -> ToolResult {
         match text_scope::classify(symbol) {
             text_scope::Address::Shape(scope, text) => {
                 if !single {
-                    return ToolResult::error(format!(
-                        "No files resolved from '{}'. Check the path.", args.file_path
-                    ));
+                    return ToolResult::error(missing_path(&args.file_path));
                 }
                 let p = PathBuf::from(&args.file_path);
                 let original = match fs::read_to_string(&p) {
@@ -86,10 +86,7 @@ pub async fn run(args: Value) -> ToolResult {
 
     let targets = resolve_targets(&args.file_path);
     if targets.is_empty() {
-        return ToolResult::error(format!(
-            "No files resolved from '{}'. Check the path - it can be an absolute file, an absolute directory, or a glob pattern (e.g. '/src/**/*.ts').",
-            args.file_path
-        ));
+        return ToolResult::error(missing_path(&args.file_path));
     }
 
     if let Some(sym) = args.symbol.as_deref() {
@@ -108,12 +105,96 @@ pub async fn run(args: Value) -> ToolResult {
     inventory(&targets)
 }
 
-fn is_glob(path: &str) -> bool {
+const SUGGEST_LIMIT: usize = 8;
+const SUGGEST_BUDGET: usize = 20_000;
+
+pub(crate) fn missing_path(raw: &str) -> String {
+    let path = PathBuf::from(raw);
+    let glob = is_glob(raw);
+    let mut anchor = path.parent().map(Path::to_path_buf);
+    while let Some(a) = anchor.clone() {
+        if a.as_os_str().is_empty() || a.is_dir() {
+            break;
+        }
+        anchor = a.parent().map(Path::to_path_buf);
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let anchor = anchor.filter(|a| !a.as_os_str().is_empty()).unwrap_or_else(|| cwd.clone());
+    let mut msg = if glob {
+        format!("No files matched '{raw}'.")
+    } else {
+        format!("No file or directory at '{raw}'.")
+    };
+    if anchor == Path::new("/") {
+        msg.push_str(" Nothing along that path exists.");
+    } else if let Ok(entries) = fs::read_dir(&anchor) {
+        let mut names: Vec<String> = entries.flatten()
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .map(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                if e.path().is_dir() { format!("{n}/") } else { n }
+            })
+            .collect();
+        names.sort();
+        let more = names.len().saturating_sub(24);
+        let mut list = names.into_iter().take(24).collect::<Vec<_>>().join(", ");
+        if more > 0 {
+            list.push_str(&format!(", … {more} more"));
+        }
+        msg.push_str(&format!(" {} exists and holds: {}.", anchor.display(), if list.is_empty() { "nothing".into() } else { list }));
+    }
+    let wanted = path.file_name().map(|n| n.to_string_lossy().to_string()).filter(|n| !is_glob(n));
+    if let Some(name) = wanted {
+        let root = if anchor == Path::new("/") || std::env::var_os("HOME").is_some_and(|h| anchor == Path::new(&h)) {
+            if cwd.starts_with(&anchor) { cwd } else { anchor.clone() }
+        } else {
+            anchor.clone()
+        };
+        let found = find_named(&root, &name);
+        if !found.is_empty() {
+            let list: Vec<String> = found.iter().map(|p| p.display().to_string()).collect();
+            msg.push_str(&format!(" Files named '{name}' under {}: {}.", root.display(), list.join(", ")));
+        }
+    }
+    msg
+}
+
+fn find_named(root: &Path, name: &str) -> Vec<PathBuf> {
+    let skip = skip_dirs();
+    let mut out = Vec::new();
+    let mut seen = 0usize;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > SUGGEST_BUDGET || out.len() >= SUGGEST_LIMIT {
+                return out;
+            }
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                if depth < MAX_DEPTH && !skip.contains(file_name.as_str()) && !file_name.starts_with('.') {
+                    stack.push((path.clone(), depth + 1));
+                }
+                if file_name == name {
+                    out.push(path);
+                }
+            } else if file_name == name {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn is_glob(path: &str) -> bool {
     let glob_chars = Regex::new(r"[*?\[\]]").unwrap();
     glob_chars.is_match(path)
 }
 
-fn resolve_targets(raw_path: &str) -> Vec<PathBuf> {
+pub(crate) fn resolve_targets(raw_path: &str) -> Vec<PathBuf> {
     if is_glob(raw_path) {
         return expand_glob(raw_path);
     }
@@ -280,7 +361,13 @@ fn study_single(path: &Path) -> ToolResult {
         out.push_str("outline:\n");
         out.push_str(&ast::outline::format_symbols_with_callees(syms, Some(&callees)));
         out.push('\n');
-    }
+    } else if let Some(format) = slots::format_of(path)
+        && let Ok(entries) = slots::entries(&content, format) {
+            out.push_str(&format!("[{} - {} slot(s)]\n\n", format.name(), entries.len()));
+            out.push_str("outline:\n");
+            out.push_str(&slot_outline(&content, format, &entries));
+            out.push('\n');
+        }
 
     out.push_str("preamble:\n");
     for line in lines.iter().take(preamble_n) {
@@ -299,6 +386,45 @@ fn study_single(path: &Path) -> ToolResult {
         metadata: Some(json!({ "path": path.display().to_string() })),
         is_error: false,
     }
+}
+
+const OUTLINE_LIMIT: usize = 200;
+
+fn slot_kind(format: slots::Format, e: &slots::Entry) -> &'static str {
+    match (format, &e.style) {
+        (slots::Format::Markdown, _) => "heading",
+        (_, slots::Style::Section) => "table",
+        _ if e.key.parse::<usize>().is_ok() => "item",
+        _ => "key",
+    }
+}
+
+fn slot_outline(content: &str, format: slots::Format, entries: &[slots::Entry]) -> String {
+    if entries.is_empty() {
+        return "(no slots detected)\n".into();
+    }
+    let idx = LineIndex::new(content);
+    let mut out = String::new();
+    for e in entries.iter().take(OUTLINE_LIMIT) {
+        let depth = match format {
+            slots::Format::Markdown => e.label.bytes().take_while(|&b| b == b'#').count().saturating_sub(1),
+            _ => e.path.matches('.').count(),
+        };
+        let name = match (format, &e.style) {
+            (slots::Format::Markdown, _) | (_, slots::Style::Section) => e.label.as_str(),
+            _ => e.key.as_str(),
+        };
+        let (a, b) = (idx.row(e.entry.0), idx.last_row(e.entry.0, e.entry.1));
+        let rows = if a == b { format!("L{a}") } else { format!("L{a}-L{b}") };
+        out.push_str(&format!("{}{} {name} {rows}\n", "  ".repeat(depth), slot_kind(format, e)));
+    }
+    if entries.len() > OUTLINE_LIMIT {
+        out.push_str(&format!(
+            "… {} more - narrow with query='name', or read one with symbol='slot path'\n",
+            entries.len() - OUTLINE_LIMIT
+        ));
+    }
+    out
 }
 
 fn inventory(targets: &[PathBuf]) -> ToolResult {
@@ -380,7 +506,7 @@ fn whole(unit: &text_scope::Unit) -> (usize, usize) {
 }
 
 fn read_range(path: &Path, tag: &str, label: &str, original: &str, start: usize, end: usize) -> ToolResult {
-    let snippet = text_scope::window(original, start, end, 1);
+    let snippet = numbered(original, start, end, 1);
     let bare = &original[start..end];
     ToolResult {
         output: format!("=== {} - '{} {}' ===\n\n{}", path.display(), tag, label, snippet),
@@ -393,6 +519,7 @@ fn read_range(path: &Path, tag: &str, label: &str, original: &str, start: usize,
 fn read_by_symbol(targets: &[PathBuf], symbol: &str) -> ToolResult {
     let mut out = String::new();
     let mut matches = 0usize;
+    let mut misses: Vec<String> = Vec::new();
     for path in targets {
         let lang = match ast::detect_language(path) { Some(l) => l, None => continue };
         let content = match fs::read_to_string(path) { Ok(s) => s, Err(_) => continue };
@@ -401,6 +528,14 @@ fn read_by_symbol(targets: &[PathBuf], symbol: &str) -> ToolResult {
                 let (start, end) = (found.start_byte, found.end_byte);
                 matches += 1;
                 out.push_str(&format!("=== {} - '{symbol}' ===\n", path.display()));
+                let within = ast::file_symbols(&content, lang).into_iter()
+                    .filter(|s| s.node_start <= found.node_start && found.node_end <= s.node_end
+                        && (s.node_start, s.node_end) != (found.node_start, found.node_end))
+                    .map(|s| format!("{} {} L{}-L{}", s.kind.tag(), s.name, s.start_row, s.end_row))
+                    .collect::<Vec<_>>();
+                if !within.is_empty() {
+                    out.push_str(&format!("within: {}\n", within.join(" > ")));
+                }
                 let mut names: Vec<String> = Vec::new();
                 for (off, name) in ast::calls::call_sites(&content, lang) {
                     if off >= start && off < end && !names.contains(&name) {
@@ -408,24 +543,23 @@ fn read_by_symbol(targets: &[PathBuf], symbol: &str) -> ToolResult {
                     }
                 }
                 if !names.is_empty() {
-                    out.push_str(&format!("calls: {}\n\n", names.join(", ")));
+                    out.push_str(&format!("calls: {}\n", names.join(", ")));
                 }
-                let slice = content.get(start..end).unwrap_or("");
-                for line in slice.lines() {
-                    out.push_str(line);
-                    out.push('\n');
-                }
+                out.push('\n');
+                out.push_str(&numbered(&content, start, end, 0));
                 out.push('\n');
             }
             Err(e) => {
-                out.push_str(&format!("=== {} - '{symbol}': {e}\n", path.display()));
+                misses.push(format!("{}: {e}", path.display()));
             }
         }
     }
     if matches == 0 {
-        return ToolResult::error(format!(
-            "no symbol path '{symbol}' across {} target(s)", targets.len()
-        ));
+        return ToolResult::error(match misses.as_slice() {
+            [one] => one.clone(),
+            [] => format!("no code files among {} target(s) to resolve '{symbol}' in", targets.len()),
+            many => format!("no symbol path '{symbol}' across {} target(s):\n{}", targets.len(), many.join("\n")),
+        });
     }
     ToolResult {
         output: out,
@@ -440,8 +574,28 @@ fn read_by_query(targets: &[PathBuf], query: &str) -> ToolResult {
     let mut out = String::new();
     let mut matches = 0usize;
     for path in targets {
-        let lang = match ast::detect_language(path) { Some(l) => l, None => continue };
         let content = match fs::read_to_string(path) { Ok(s) => s, Err(_) => continue };
+        let lang = match ast::detect_language(path) {
+            Some(l) => l,
+            None => {
+                let Some(format) = slots::format_of(path) else { continue };
+                let Ok(entries) = slots::entries(&content, format) else { continue };
+                let idx = LineIndex::new(&content);
+                let hits: Vec<&slots::Entry> = entries.iter()
+                    .filter(|e| e.path.to_lowercase().contains(&needle) || e.label.to_lowercase().contains(&needle))
+                    .collect();
+                if hits.is_empty() { continue; }
+                out.push_str(&format!("=== {} ===\n", path.display()));
+                for e in hits {
+                    matches += 1;
+                    let shown = if format == slots::Format::Markdown { &e.label } else { &e.path };
+                    let (a, b) = (idx.row(e.entry.0), idx.last_row(e.entry.0, e.entry.1));
+                    let rows = if a == b { format!("L{a}") } else { format!("L{a}-L{b}") };
+                    out.push_str(&format!("{} {shown} {rows}\n", slot_kind(format, e)));
+                }
+                continue;
+            }
+        };
         let syms = ast::file_symbols(&content, lang);
         let hits: Vec<_> = syms.iter()
             .filter(|s| s.name.to_lowercase().contains(&needle))

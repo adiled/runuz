@@ -19,6 +19,10 @@ pub fn is_code_file(path: &Path) -> bool {
 }
 
 pub(crate) fn detect_language(path: &Path) -> Option<LangSpec> {
+    let base = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if matches!(base, "Rakefile" | "Gemfile" | "Guardfile" | "Podfile" | "Vagrantfile" | "Fastfile") {
+        return Some(LangSpec::Ruby);
+    }
     let ext = path.extension().and_then(|s| s.to_str())?.to_ascii_lowercase();
     match ext.as_str() {
         "rs" => Some(LangSpec::Rust),
@@ -29,6 +33,11 @@ pub(crate) fn detect_language(path: &Path) -> Option<LangSpec> {
         "tsx" => Some(LangSpec::Tsx),
         "xml" | "svg" | "xsl" => Some(LangSpec::Xml),
         "html" | "htm" | "xhtml" => Some(LangSpec::Html),
+        "c" => Some(LangSpec::C),
+        "h" | "cc" | "cpp" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" | "ipp" | "inl" | "tpp" => Some(LangSpec::Cpp),
+        "java" => Some(LangSpec::Java),
+        "rb" | "rake" | "gemspec" | "ru" => Some(LangSpec::Ruby),
+        "zig" => Some(LangSpec::Zig),
         _ => None,
     }
 }
@@ -43,6 +52,11 @@ pub(crate) enum LangSpec {
     Tsx,
     Xml,
     Html,
+    C,
+    Cpp,
+    Java,
+    Ruby,
+    Zig,
 }
 
 impl LangSpec {
@@ -56,6 +70,11 @@ impl LangSpec {
             LangSpec::Tsx        => tree_sitter_typescript::LANGUAGE_TSX.into(),
             LangSpec::Xml        => tree_sitter_xml::LANGUAGE_XML.into(),
             LangSpec::Html       => tree_sitter_html::LANGUAGE.into(),
+            LangSpec::C          => tree_sitter_c::LANGUAGE.into(),
+            LangSpec::Cpp        => tree_sitter_cpp::LANGUAGE.into(),
+            LangSpec::Java       => tree_sitter_java::LANGUAGE.into(),
+            LangSpec::Ruby       => tree_sitter_ruby::LANGUAGE.into(),
+            LangSpec::Zig        => tree_sitter_zig::LANGUAGE.into(),
         }
     }
 
@@ -69,6 +88,11 @@ impl LangSpec {
             LangSpec::Tsx        => "tsx",
             LangSpec::Xml        => "xml",
             LangSpec::Html       => "html",
+            LangSpec::C          => "c",
+            LangSpec::Cpp        => "cpp",
+            LangSpec::Java       => "java",
+            LangSpec::Ruby       => "ruby",
+            LangSpec::Zig        => "zig",
         }
     }
 
@@ -76,8 +100,21 @@ impl LangSpec {
         self == LangSpec::Python
     }
 
-    fn is_js_family(self) -> bool {
+    pub(crate) fn is_js_family(self) -> bool {
         matches!(self, LangSpec::JavaScript | LangSpec::TypeScript | LangSpec::Tsx)
+    }
+
+    pub(crate) fn is_c_family(self) -> bool {
+        matches!(self, LangSpec::C | LangSpec::Cpp)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn all() -> &'static [LangSpec] {
+        &[
+            LangSpec::Rust, LangSpec::Python, LangSpec::Go, LangSpec::JavaScript, LangSpec::TypeScript,
+            LangSpec::Tsx, LangSpec::Xml, LangSpec::Html, LangSpec::C, LangSpec::Cpp, LangSpec::Java,
+            LangSpec::Ruby, LangSpec::Zig,
+        ]
     }
 }
 
@@ -117,15 +154,18 @@ pub(crate) fn file_symbols(source: &str, lang: LangSpec) -> Vec<Symbol> {
                 }
         }
         let (Some(name), Some(node)) = (name, def) else { continue };
-        if kind == SymbolKind::Other {
+        if kind == SymbolKind::Other || name.is_empty() {
+            continue;
+        }
+        if let Some(seen) = out.iter_mut().find(|s| s.name == name && s.node_start == node.start_byte() && s.node_end == node.end_byte()) {
+            if kind.rank() > seen.kind.rank() {
+                seen.kind = kind;
+            }
             continue;
         }
         let outer = widen(node, lang);
         let start_byte = leading_start(outer, source, lang);
         let end_byte = outer.end_byte();
-        if out.iter().any(|s| s.name == name && s.node_start == node.start_byte() && s.node_end == node.end_byte()) {
-            continue;
-        }
         out.push(Symbol {
             name,
             kind,
@@ -135,10 +175,34 @@ pub(crate) fn file_symbols(source: &str, lang: LangSpec) -> Vec<Symbol> {
             end_row: lines.last_row(start_byte, end_byte),
             node_start: node.start_byte(),
             node_end: node.end_byte(),
+            owner: owner_hint(node, source, lang),
         });
     }
     out.sort_by(|a, b| a.start_byte.cmp(&b.start_byte).then(b.end_byte.cmp(&a.end_byte)));
     out
+}
+
+fn owner_hint(node: Node, source: &str, lang: LangSpec) -> Option<String> {
+    match lang {
+        LangSpec::Go if node.kind() == "method_declaration" => {
+            let receiver = node.child_by_field_name("receiver")?;
+            let text = &source[receiver.byte_range()];
+            let ty = text.trim_matches(|c| c == '(' || c == ')').split_whitespace().last()?;
+            Some(ty.trim_start_matches('*').split('[').next()?.to_string())
+        }
+        LangSpec::Cpp if node.kind() == "function_definition" => {
+            let mut d = node.child_by_field_name("declarator")?;
+            loop {
+                if d.kind() == "qualified_identifier" {
+                    let scope = d.child_by_field_name("scope")?;
+                    let text = &source[scope.byte_range()];
+                    return Some(text.rsplit("::").next()?.split('<').next()?.trim().to_string());
+                }
+                d = d.child_by_field_name("declarator")?;
+            }
+        }
+        _ => None,
+    }
 }
 
 fn count_kind(node: Node, kinds: &[&str]) -> usize {
@@ -180,6 +244,24 @@ fn widen<'t>(node: Node<'t>, lang: LangSpec) -> Node<'t> {
                 node = p;
             }
         }
+        LangSpec::C | LangSpec::Cpp => {
+            if node.kind() == "init_declarator" {
+                match node.parent() {
+                    Some(p) if count_kind(p, &["init_declarator", "identifier", "pointer_declarator"]) == 1 => node = p,
+                    _ => return node,
+                }
+            }
+            if let Some(p) = node.parent().filter(|p| p.kind() == "template_declaration") {
+                node = p;
+            }
+        }
+        LangSpec::Java
+            if node.kind() == "variable_declarator" => {
+                match node.parent() {
+                    Some(p) if count_kind(p, &["variable_declarator"]) == 1 => node = p,
+                    _ => return node,
+                }
+            }
         _ => {}
     }
     node
@@ -188,7 +270,14 @@ fn widen<'t>(node: Node<'t>, lang: LangSpec) -> Node<'t> {
 fn leading_start(node: Node, source: &str, lang: LangSpec) -> usize {
     let mut start = node.start_byte();
     let mut top_row = node.start_position().row;
-    let mut sibling = node.prev_sibling();
+    let mut anchor = node;
+    while anchor.prev_sibling().is_none() {
+        match anchor.parent() {
+            Some(p) if p.start_byte() == anchor.start_byte() && p.parent().is_some() => anchor = p,
+            _ => break,
+        }
+    }
+    let mut sibling = anchor.prev_sibling();
     while let Some(sib) = sibling {
         let text = &source[sib.byte_range()];
         let adjacent = sib.end_position().row + 1 >= top_row && alone_before(source, sib.start_byte());
@@ -199,7 +288,9 @@ fn leading_start(node: Node, source: &str, lang: LangSpec) -> usize {
                 "block_comment" => text.starts_with("/**") && !text.starts_with("/***") && text != "/**/",
                 _ => false,
             },
-            LangSpec::Go => sib.kind() == "comment" && adjacent,
+            LangSpec::Go | LangSpec::C | LangSpec::Cpp | LangSpec::Ruby => sib.kind() == "comment" && adjacent,
+            LangSpec::Java => matches!(sib.kind(), "block_comment") && text.starts_with("/**") && adjacent,
+            LangSpec::Zig => sib.kind() == "comment" && text.starts_with("///") && adjacent,
             l if l.is_js_family() => match sib.kind() {
                 "decorator" => true,
                 "comment" => text.starts_with("/**") && adjacent,
@@ -255,6 +346,7 @@ pub(crate) fn resolve_path(source: &str, lang: LangSpec, path: &str) -> Result<S
         end_row: lines.last_row(found.start_byte(), found.end_byte()),
         node_start: found.start_byte(),
         node_end: found.end_byte(),
+        owner: None,
     })
 }
 
@@ -294,7 +386,14 @@ fn inside(child: &Symbol, parent: &Symbol) -> bool {
         && (child.node_start, child.node_end) != (parent.node_start, parent.node_end)
 }
 
-pub(crate) fn resolve_named<'a>(symbols: &'a [Symbol], segs: &[&str]) -> Result<&'a Symbol, String> {
+fn enclosing_all<'a>(candidates: &[&'a Symbol]) -> Option<&'a Symbol> {
+    if candidates.len() < 2 {
+        return None;
+    }
+    candidates.iter().copied().find(|outer| candidates.iter().all(|c| std::ptr::eq(*c, *outer) || inside(c, outer)))
+}
+
+pub(crate) fn resolve_all<'a>(symbols: &'a [Symbol], segs: &[&str]) -> Result<Vec<&'a Symbol>, String> {
     let (first, pin) = split_pin(segs[0]);
     let mut candidates: Vec<&Symbol> = symbols.iter().filter(|s| s.name == first).collect();
     if candidates.is_empty() {
@@ -307,17 +406,13 @@ pub(crate) fn resolve_named<'a>(symbols: &'a [Symbol], segs: &[&str]) -> Result<
             first, candidates.len(), segs[0], describe(&candidates, first)
         ))?;
         candidates = vec![picked];
-    } else if candidates.len() > 1 && segs.len() == 1 {
-        return Err(format!(
-            "symbol '{first}' is ambiguous: {}. Pin one with #N or qualify it with its container",
-            describe(&candidates, first)
-        ));
     }
     for (depth, raw) in segs.iter().enumerate().skip(1) {
         let (seg, pin) = split_pin(raw);
         let mut children: Vec<&Symbol> = Vec::new();
         for parent in &candidates {
-            for s in symbols.iter().filter(|s| s.name == seg && inside(s, parent)) {
+            let owned = |s: &Symbol| s.owner.as_deref() == Some(parent.name.as_str()) && parent.kind.is_container();
+            for s in symbols.iter().filter(|s| s.name == seg && (inside(s, parent) || owned(s))) {
                 if !children.iter().any(|c| std::ptr::eq(*c, s)) {
                     children.push(s);
                 }
@@ -325,7 +420,7 @@ pub(crate) fn resolve_named<'a>(symbols: &'a [Symbol], segs: &[&str]) -> Result<
         }
         if children.is_empty() {
             let within: Vec<&Symbol> = symbols.iter()
-                .filter(|s| candidates.iter().any(|p| inside(s, p)))
+                .filter(|s| candidates.iter().any(|p| inside(s, p) || s.owner.as_deref() == Some(p.name.as_str())))
                 .collect();
             return Err(format!(
                 "symbol '{seg}' not found inside '{}'. Inside it: {}",
@@ -341,14 +436,28 @@ pub(crate) fn resolve_named<'a>(symbols: &'a [Symbol], segs: &[&str]) -> Result<
         }
         candidates = children;
     }
-    if candidates.len() > 1 {
-        let last = split_pin(segs[segs.len() - 1]).0;
+    Ok(candidates)
+}
+
+pub(crate) fn resolve_named<'a>(symbols: &'a [Symbol], segs: &[&str]) -> Result<&'a Symbol, String> {
+    let candidates = resolve_all(symbols, segs)?;
+    if candidates.len() == 1 {
+        return Ok(candidates[0]);
+    }
+    if let Some(outer) = enclosing_all(&candidates) {
+        return Ok(outer);
+    }
+    let last = split_pin(segs[segs.len() - 1]).0;
+    if segs.len() == 1 {
         return Err(format!(
-            "symbol path '{}' is ambiguous: {}. Pin one with #N",
-            segs.join("."), describe(&candidates, last)
+            "symbol '{last}' is ambiguous: {}. Pin one with #N or qualify it with its container",
+            describe(&candidates, last)
         ));
     }
-    Ok(candidates[0])
+    Err(format!(
+        "symbol path '{}' is ambiguous: {}. Pin one with #N",
+        segs.join("."), describe(&candidates, last)
+    ))
 }
 
 pub(crate) fn imports_symbol(source: &str, lang: LangSpec) -> Option<Symbol> {
@@ -364,7 +473,7 @@ pub(crate) fn imports_symbol(source: &str, lang: LangSpec) -> Option<Symbol> {
     let mut span: Option<(usize, usize)> = None;
     for child in root.children(&mut cur) {
         let kind = child.kind();
-        if IMPORTS.contains(&kind) {
+        if IMPORTS.contains(&kind) || is_import_like(child, source, lang) {
             span = Some(match span {
                 None => (child.start_byte(), child.end_byte()),
                 Some((s, _)) => (s, child.end_byte()),
@@ -384,7 +493,28 @@ pub(crate) fn imports_symbol(source: &str, lang: LangSpec) -> Option<Symbol> {
         end_row: lines.last_row(start_byte, end_byte),
         node_start: start_byte,
         node_end: end_byte,
+        owner: None,
     })
+}
+
+fn is_import_like(node: Node, source: &str, lang: LangSpec) -> bool {
+    match (lang, node.kind()) {
+        (LangSpec::Ruby, "call") => {
+            node.child_by_field_name("receiver").is_none()
+                && node.child_by_field_name("method")
+                    .is_some_and(|m| matches!(&source[m.byte_range()], "require" | "require_relative" | "load"))
+        }
+        (LangSpec::Zig, "variable_declaration") => {
+            let text = &source[node.byte_range()];
+            let Some((_, value)) = text.split_once('=') else { return false };
+            let value = value.trim().trim_end_matches(';').trim();
+            let ident = |seg: &str| seg.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                && seg.chars().all(|c| c.is_alphanumeric() || c == '_');
+            let path: Vec<&str> = value.split('.').collect();
+            value.starts_with("@import(") || (path.len() > 1 && path.iter().all(|seg| ident(seg)))
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn enclosing_symbol(symbols: &[Symbol], byte: usize) -> Option<&Symbol> {
@@ -709,6 +839,67 @@ mod tests {
     fn typescript_finds_functions_classes_consts() {
         let src = "function alpha(): number { return 1; }\nclass Beta { method(): number { return 2; } }\nconst GAMMA = 42;\ntype Delta = string;\nabstract class Eps {}\n";
         assert_eq!(names(src, LangSpec::TypeScript), vec!["alpha", "Beta", "method", "GAMMA", "Delta", "Eps"]);
+    }
+
+    #[test]
+    fn c_symbols_docs_and_walks() {
+        let src = "#include <stdio.h>\n#include \"x.h\"\n\n/* Adds. */\nstatic int add(int a, int *b) {\n    for (;;) { break; }\n    return a;\n}\nint *alloc(void);\nstruct Point { int x; int *y; };\ntypedef struct { int z; } Z;\nenum Color { RED, GREEN };\nint g = 1, h = 2;\n#define MAX 10\n";
+        assert_eq!(names(src, LangSpec::C), vec!["add", "alloc", "Point", "x", "y", "Z", "z", "Color", "RED", "GREEN", "g", "h", "MAX"]);
+        assert_eq!(text_of(src, LangSpec::C, "add"), "/* Adds. */\nstatic int add(int a, int *b) {\n    for (;;) { break; }\n    return a;\n}");
+        assert_eq!(text_of(src, LangSpec::C, "add.loop"), "for (;;) { break; }");
+        assert_eq!(text_of(src, LangSpec::C, "add.return"), "return a;");
+        assert_eq!(text_of(src, LangSpec::C, "Point.y"), "int *y;");
+        assert_eq!(text_of(src, LangSpec::C, "g"), "g = 1");
+        assert_eq!(text_of(src, LangSpec::C, "imports"), "#include <stdio.h>\n#include \"x.h\"\n");
+    }
+
+    #[test]
+    fn cpp_classes_namespaces_templates_and_owners() {
+        let src = "namespace ns {\n/// A foo.\nclass Foo {\npublic:\n  int x;\n  void run() const { helper(x); }\n  void later();\n};\nvoid Foo::later() { try { a(); } catch (...) { b(); } }\ntemplate <typename T> T id(T v) { return v; }\n}\n";
+        assert_eq!(names(src, LangSpec::Cpp), vec!["ns", "Foo", "x", "run", "later", "later", "id"]);
+        assert_eq!(text_of(src, LangSpec::Cpp, "Foo#1"), "/// A foo.\nclass Foo {\npublic:\n  int x;\n  void run() const { helper(x); }\n  void later();\n}");
+        assert_eq!(text_of(src, LangSpec::Cpp, "Foo.run"), "void run() const { helper(x); }");
+        assert!(resolve_path(src, LangSpec::Cpp, "Foo.later").unwrap_err().contains("later#2"));
+        assert_eq!(text_of(src, LangSpec::Cpp, "Foo.later#2.try.otherwise"), "catch (...) { b(); }");
+        assert_eq!(text_of(src, LangSpec::Cpp, "id"), "template <typename T> T id(T v) { return v; }");
+    }
+
+    #[test]
+    fn java_classes_members_and_constructors() {
+        let src = "import java.util.List;\nimport java.util.Map;\n\n/** A foo. */\n@Annot\npublic class Foo {\n  private int x = 1, y;\n  /** Runs. */\n  @Override\n  public void run(int a) { if (a > 0) { b(); } else if (a < 0) { c(); } else { d(); } }\n  Foo() {}\n  enum E { A, B }\n}\n";
+        assert_eq!(names(src, LangSpec::Java), vec!["Foo", "x", "y", "run", "Foo", "E", "A", "B"]);
+        assert!(text_of(src, LangSpec::Java, "Foo").starts_with("/** A foo. */\n@Annot\npublic class Foo {"));
+        assert_eq!(text_of(src, LangSpec::Java, "Foo.x"), "x = 1");
+        assert_eq!(text_of(src, LangSpec::Java, "Foo.run.when.otherwise#2"), "{ d(); }");
+        assert!(text_of(src, LangSpec::Java, "Foo.run").starts_with("/** Runs. */\n  @Override\n  public void run"));
+        assert_eq!(text_of(src, LangSpec::Java, "imports"), "import java.util.List;\nimport java.util.Map;");
+    }
+
+    #[test]
+    fn ruby_modules_classes_methods_constants() {
+        let src = "require 'json'\nrequire_relative 'x'\n\nmodule M\n  # A foo.\n  class Foo < Bar\n    LIMIT = 3\n    # Runs.\n    def run(a)\n      if a then b elsif c then d else e end\n    end\n    def self.build; end\n  end\nend\n";
+        assert_eq!(names(src, LangSpec::Ruby), vec!["M", "Foo", "LIMIT", "run", "build"]);
+        assert!(text_of(src, LangSpec::Ruby, "M.Foo").starts_with("# A foo.\n  class Foo < Bar"));
+        assert_eq!(text_of(src, LangSpec::Ruby, "Foo.run.when.otherwise#2"), "else e");
+        assert_eq!(text_of(src, LangSpec::Ruby, "imports"), "require 'json'\nrequire_relative 'x'");
+    }
+
+    #[test]
+    fn zig_containers_tests_and_imports() {
+        let src = "const std = @import(\"std\");\nconst Io = std.Io;\n\npub const base: u32 = 1;\n\n/// A point.\npub const Point = struct {\n    x: i32,\n    pub fn len(self: Point) i32 { if (self.x > 0) { return 1; } else { return 2; } }\n};\nconst Empty = struct {};\ntest \"len works\" { try std.testing.expect(true); }\n";
+        assert_eq!(names(src, LangSpec::Zig), vec!["std", "Io", "base", "Point", "x", "len", "Empty", "len works"]);
+        assert_eq!(text_of(src, LangSpec::Zig, "imports"), "const std = @import(\"std\");\nconst Io = std.Io;");
+        assert!(text_of(src, LangSpec::Zig, "Point").starts_with("/// A point.\npub const Point = struct {"));
+        assert_eq!(text_of(src, LangSpec::Zig, "Point.len.when.otherwise"), "else { return 2; }");
+        assert_eq!(text_of(src, LangSpec::Zig, "len works"), "test \"len works\" { try std.testing.expect(true); }");
+        assert_eq!(resolve_path(src, LangSpec::Zig, "Point").unwrap().kind, SymbolKind::Class);
+    }
+
+    #[test]
+    fn languages_detect_by_extension_and_name() {
+        for (path, lang) in [("a.c", LangSpec::C), ("a.h", LangSpec::Cpp), ("a.hpp", LangSpec::Cpp), ("A.java", LangSpec::Java), ("a.rb", LangSpec::Ruby), ("Rakefile", LangSpec::Ruby), ("a.zig", LangSpec::Zig)] {
+            assert_eq!(detect_language(Path::new(path)), Some(lang), "{path}");
+        }
     }
 
     #[test]

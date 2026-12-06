@@ -395,27 +395,6 @@ pub(crate) fn validate_structure(path: &Path, before: Option<&str>, after: &str)
     slots::validate(format, after)
 }
 
-pub(crate) fn window(source: &str, edit_start: usize, edit_end: usize, ctx_lines: usize) -> String {
-    let mut ctx_start = edit_start;
-    for _ in 0..ctx_lines {
-        if ctx_start == 0 {
-            break;
-        }
-        ctx_start = source[..ctx_start - 1].rfind('\n').map(|p| p + 1).unwrap_or(0);
-    }
-    let mut ctx_end = edit_end;
-    for _ in 0..ctx_lines {
-        match source[ctx_end..].find('\n') {
-            Some(p) => ctx_end += p + 1,
-            None => {
-                ctx_end = source.len();
-                break;
-            }
-        }
-    }
-    source.get(ctx_start..ctx_end).unwrap_or("").to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

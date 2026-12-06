@@ -34,6 +34,24 @@ impl LineIndex {
     }
 }
 
+pub(crate) fn numbered(source: &str, start: usize, end: usize, ctx: usize) -> String {
+    let idx = LineIndex::new(source);
+    let total = idx.row(source.len().saturating_sub(1)).max(1);
+    let a = idx.row(start.min(source.len()));
+    let b = idx.last_row(start, end.min(source.len()));
+    let lo = a.saturating_sub(ctx).max(1);
+    let hi = (b + ctx).min(total);
+    let width = hi.to_string().len();
+    let lines: Vec<&str> = source.split('\n').collect();
+    let mut out = String::new();
+    for row in lo..=hi {
+        let text = lines.get(row - 1).copied().unwrap_or("");
+        out.push_str(format!("{row:>width$} | {text}").trim_end());
+        out.push('\n');
+    }
+    out
+}
+
 pub(crate) fn line_start(s: &str, i: usize) -> usize {
     s.as_bytes()[..i].iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1)
 }
@@ -242,6 +260,13 @@ mod tests {
     #[test]
     fn shape_inline_drops_first_indent() {
         assert_eq!(shape_inline("fn a() {\n    b();\n}", "    ", false), "fn a() {\n        b();\n    }");
+    }
+
+    #[test]
+    fn numbered_shows_whole_lines() {
+        let s = "a\n  bb\nc\n";
+        assert_eq!(numbered(s, 4, 6, 0), "2 |   bb\n");
+        assert_eq!(numbered(s, 4, 6, 1), "1 | a\n2 |   bb\n3 | c\n");
     }
 
     #[test]
