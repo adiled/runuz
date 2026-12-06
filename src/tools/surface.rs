@@ -12,8 +12,8 @@ pub struct SurfaceTool {
 pub const SURFACE: &[SurfaceTool] = &[
     SurfaceTool {
         command: "read",
-        description: "Filesystem analysis: discover, study, and search. Works on any file. Code returns a STRUCTURE-ONLY symbol outline (kinds, names, line ranges, no source dumps) with per-symbol callees as a `→ name, name` suffix; configs and docs return an anchor outline; extensionless files return content. Path auto-detection: file | directory | glob. Pick at most one modifier: symbol (any address, the same one the writers take: NAME or rung 'token|slot|statement|block <text>'; outputs that unit with its attached docs/decorators, prefixed by its calls: line for code names), query (fuzzy on symbol NAMES, structure listing only), pattern (regex over CONTENT).",
-        props: &["file_path", "symbol", "query", "pattern"],
+        description: "Filesystem analysis: discover, study, and search. Works on any file. Code returns a STRUCTURE-ONLY symbol outline (kinds, names, line ranges, no source dumps) with per-symbol callees as a `→ name, name` suffix; configs and docs return an anchor outline; extensionless files return content. Path auto-detection: file | directory | glob. Pick at most one modifier: symbol (any address, the same one the writers take: NAME or rung 'token|slot|statement|block <text>'; outputs that unit numbered by line, with its attached docs/decorators and within:/calls: lines for code names), query (symbol names and config slot paths, structure listing only), pattern (regex over CONTENT), match (a code pattern with $A / $$$ARGS placeholders, listed with captures; symbol may narrow it, where filters captures).",
+        props: &["file_path", "symbol", "query", "pattern", "match", "where"],
         required: &["file_path"],
     },
     SurfaceTool {
@@ -48,9 +48,15 @@ pub const SURFACE: &[SurfaceTool] = &[
     },
     SurfaceTool {
         command: "rename",
-        description: "Rename within one code file, scope aware: a free item is renamed at its definition and uses but not at Other::name or x.name; a member (Type.method, Type.field) at its definition and member access (x.m, self.m, this.m, Self::m); a local by its scope (fn_name.local). Strings and comments are untouched. On text files the word is renamed everywhere.",
+        description: "Rename within one code file, scope aware: a free item is renamed at its definition and uses but not at Other::name or x.name; a member (Type.method, Type.field) at its definition and member access (x.m, self.m, this.m, Self::m); a local by its scope (fn_name.local). Strings and comments are untouched. file_path may be a directory or glob: references are followed through imports, aliases and packages, and every file is checked before any is written. On text files the word is renamed everywhere.",
         props: &["file_path", "symbol", "new_name"],
         required: &["file_path", "symbol", "new_name"],
+    },
+    SurfaceTool {
+        command: "rewrite",
+        description: "Structural search and replace across a file, directory or glob. match is code in the file's language with placeholders: $A one node, $$$ARGS any run of siblings, $_ one node unbound; a name used twice must match the same text. new_source is the template, using the same names ('' deletes each match). where holds NAME~regex or NAME!~regex lines that captures must satisfy. symbol keeps only matches inside that unit (e.g. Server.start). Every changed file is re-parsed and all are validated before any is written. Preview with read match=... first.",
+        props: &["file_path", "match", "new_source", "symbol", "where"],
+        required: &["file_path", "match", "new_source"],
     },
 ];
 

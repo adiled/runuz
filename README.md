@@ -4,7 +4,10 @@ runuz is a headless AST-based coding and semantic prose editing agent.
 It reads any project on Earth (code, configs, docs, data) and makes
 surgical edits to it, guided by the real structure of the file rather
 than by guessing at strings. Code is handled through its AST via
-tree-sitter; everything else is handled structurally. It ships as a
+tree-sitter; everything else is handled structurally. It renames across
+a tree by following imports, and rewrites by code pattern
+(`console.log($$$A)` → `logger.debug($$$A)`), scoped to a symbol when
+you want. It ships as a
 single binary you can install anywhere.
 
 ## Install
@@ -40,6 +43,11 @@ with orchd. See [`hive/README.md`](hive/README.md).
 - [x] TSX (`tsx`)
 - [x] HTML (`html`, `htm`, `xhtml`)
 - [x] XML (`xml`, `svg`, `xsl`)
+- [x] C (`c`)
+- [x] C++ (`cc`, `cpp`, `cxx`, `h`, `hpp`, `hh` and kin)
+- [x] Java (`java`)
+- [x] Ruby (`rb`, `rake`, `gemspec`, `Rakefile`, `Gemfile`)
+- [x] Zig (`zig`)
 - [x] Structured files (`json`, `yaml`, `toml`, `env`)
 - [x] All text files
 

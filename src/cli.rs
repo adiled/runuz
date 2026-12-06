@@ -14,6 +14,7 @@ pub enum Command {
     Insert(InsertArgs),
     Delete(DeleteArgs),
     Rename(RenameArgs),
+    Rewrite(RewriteArgs),
     Tools,
 }
 
@@ -23,6 +24,17 @@ pub struct ReadArgs {
     pub symbol: Option<String>,
     pub query: Option<String>,
     pub pattern: Option<String>,
+    pub matcher: Option<String>,
+    pub wheres: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct RewriteArgs {
+    pub file_path: String,
+    pub matcher: String,
+    pub new_source: Option<String>,
+    pub symbol: Option<String>,
+    pub wheres: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -116,8 +128,9 @@ impl Args {
             "insert_after"  => Command::Insert(insert_args(&pairs, "after")?),
             "delete" => Command::Delete(delete_args(&pairs)?),
             "rename" => Command::Rename(rename_args(&pairs)?),
+            "rewrite" => Command::Rewrite(rewrite_args(&pairs)?),
             "tools" => Command::Tools,
-            other => bail!("unknown subcommand {other:?} - use read, create, replace, insert_before, insert_after, delete, rename, or tools"),
+            other => bail!("unknown subcommand {other:?} - use read, create, replace, insert_before, insert_after, delete, rename, rewrite, or tools"),
         };
         Ok(Args { cmd, json })
     }
@@ -152,17 +165,38 @@ fn addr_flags(pairs: &[(String, String)]) -> Result<(Option<String>, Option<Stri
     Ok((symbol, symbols))
 }
 
+fn every(pairs: &[(String, String)], key: &str) -> Vec<String> {
+    pairs.iter().filter(|(k, _)| k == key).map(|(_, v)| v.clone()).collect()
+}
+
 fn read_args(pairs: &[(String, String)]) -> Result<ReadArgs> {
-    allow(pairs, "read", &["file-path", "symbol", "query", "pattern"])?;
-    let modifiers = ["symbol", "query", "pattern"].iter().filter(|m| opt(pairs, m).is_some()).count();
-    if modifiers > 1 {
-        bail!("read takes at most one of --symbol, --query, --pattern");
+    allow(pairs, "read", &["file-path", "symbol", "query", "pattern", "match", "where"])?;
+    let matcher = opt(pairs, "match");
+    let scoped = if matcher.is_some() { ["query", "pattern", "match"].as_slice() } else { ["symbol", "query", "pattern"].as_slice() };
+    if scoped.iter().filter(|m| opt(pairs, m).is_some()).count() > 1 {
+        bail!("read takes at most one of --symbol, --query, --pattern, --match (--symbol may narrow --match)");
+    }
+    if matcher.is_none() && opt(pairs, "where").is_some() {
+        bail!("--where filters --match captures; give --match too");
     }
     Ok(ReadArgs {
         file_path: req(pairs, "file-path")?.to_string(),
         symbol: opt(pairs, "symbol"),
         query: opt(pairs, "query"),
         pattern: opt(pairs, "pattern"),
+        matcher,
+        wheres: every(pairs, "where"),
+    })
+}
+
+fn rewrite_args(pairs: &[(String, String)]) -> Result<RewriteArgs> {
+    allow(pairs, "rewrite", &["file-path", "match", "new-source", "symbol", "where"])?;
+    Ok(RewriteArgs {
+        file_path: req(pairs, "file-path")?.to_string(),
+        matcher: req(pairs, "match")?.to_string(),
+        new_source: opt(pairs, "new-source"),
+        symbol: opt(pairs, "symbol"),
+        wheres: every(pairs, "where"),
     })
 }
 
@@ -226,12 +260,15 @@ fn help() {
 
 USAGE:
   runuz read --file-path <path> [--symbol ADDR | --query Q | --pattern RE]
+  runuz read --file-path <path> --match PAT [--symbol ADDR] [--where 'A~RE']
   runuz create  --file-path <path> --new-source T
   runuz replace --file-path <path> [--symbol ADDR | --symbols A,B] --new-source T
   runuz insert_before --file-path <path> --symbol ADDR --new-source T
   runuz insert_after  --file-path <path> --symbol ADDR --new-source T
   runuz delete --file-path <path> (--symbol ADDR | --symbols A,B)
   runuz rename --file-path <path> --symbol NAME --new-name Y
+  runuz rewrite --file-path <path> --match PAT --new-source TPL
+                [--symbol ADDR] [--where 'A~RE']...
   runuz tools [--json]                      (advertised tool surface)
 
 --symbol addresses ANY unit of ANY file, one grammar:
@@ -245,6 +282,14 @@ USAGE:
                     plain substring on other files
   'statement <s>'   the line containing <s>
   'block <s>'       the blank-line paragraph containing <s>
+
+--match is a code pattern in the file's language: $A matches one node,
+$$$ARGS any run of siblings, $_ one node unbound; a name used twice
+must match the same text. --new-source on rewrite is a template using
+the same names. --where 'A~regex' (or 'A!~regex') keeps matches whose
+capture fits; repeat it to add more. --symbol keeps only matches inside
+that unit. rename and rewrite take a directory or glob and change every
+file at once, or none.
 
 An address that matches several places fails and lists them; pin one
 with #N ('token foo#2'). Named units carry their attached decorators,

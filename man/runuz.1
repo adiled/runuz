@@ -66,12 +66,32 @@ runuz \- standalone filesystem CLI: read, create, and surgically edit files by s
 .B \-\-symbols
 .IR a,b ]
 .br
+.B runuz read \-\-file\-path
+.I path
+.B \-\-match
+.I pattern
+.RB [ \-\-symbol
+.IR addr ]
+.RB [ \-\-where
+.IR cond ]
+.br
 .B runuz rename \-\-file\-path
 .I path
 .B \-\-symbol
 .I name
 .B \-\-new\-name
 .IR name
+.br
+.B runuz rewrite \-\-file\-path
+.I path
+.B \-\-match
+.I pattern
+.B \-\-new\-source
+.I template
+.RB [ \-\-symbol
+.IR addr ]
+.RB [ \-\-where
+.IR cond ]...
 .br
 .B runuz tools
 .RI [
@@ -118,7 +138,10 @@ STRUCTURE\-ONLY symbol outline: kind, name, and line range per symbol
 suffix.
 .TP
 .B config / document
-Anchor outline (JSON keys, YAML/TOML/env names, markdown headings).
+Slot outline: JSON, TOML, YAML and env keys and markdown headings, nested
+by path, each with its line range.  These are the paths
+.B slot
+addresses.
 .TP
 .B extensionless
 Raw content.
@@ -128,18 +151,32 @@ At most one modifier:
 .RS 4
 .TP
 .B \-\-symbol
-Output just the addressed unit's range.  For code names the range is
-prefixed with a
+Output just the addressed unit, numbered by line.  For code names a
+.I within:
+line names the units that contain it and a
 .I calls:
-line.
+line lists what it calls.
 .TP
 .B \-\-query
-Fuzzy search over symbol NAMES.  Structure listing only, no content.
+Search over symbol names, and over slot paths in configs.  Structure
+listing only, no content.
 .TP
 .B \-\-pattern
 Regular expression over content.  Every hit is annotated with the
 smallest enclosing symbol (function, class, ...) when the file is code.
+.TP
+.B \-\-match
+A code pattern (see PATTERNS).  Each hit prints as
+.IR path:line:col ,
+its enclosing symbol, the first line of the match and its captures.
+.B \-\-symbol
+may narrow it to one unit and
+.B \-\-where
+filters captures.
 .RE
+.PP
+A path that does not exist is answered with what does: the nearest
+existing folder and what it holds, and files of the same name under it.
 .TP
 .B create
 Create a new file, and its missing parent directories.  Fails if the
@@ -211,6 +248,29 @@ Shorthand fields keep their meaning (\fI{ x }\fP becomes
 \fI{ x: y }\fP).
 Strings and comments are never touched.  On text files the word is
 renamed everywhere.
+.IP
+Given a directory or glob, rename works across files.  Definitions are
+found in all of them; the same free name defined in two unrelated files
+is refused.  Other files change only where they reach the definition:
+through an import alias (a Zig
+.I @import
+by path or by a
+.B build.zig
+module, a Python module, a JS namespace, a Go package), through an
+imported name
+.RI ( use ,
+.IR "from x import" ,
+.IR "import { x }" ),
+through the same package (Go, Java), or always (C, C++, Ruby).  In
+Java, C++ and Ruby an unqualified use of a member inside its type is
+renamed unless a local of that name shadows it.  Every file is checked
+before any is written.
+.TP
+.B rewrite
+Structural search and replace (see PATTERNS) over a file, directory or
+glob.  Every match is replaced by the template, every changed file is
+re\-parsed, and either all files are written or none.  A pattern that
+matches nothing fails.
 .TP
 .B tools
 Advertise the tool surface.  With
@@ -401,6 +461,42 @@ is first looked up as written
 only when that finds nothing does
 .I #N
 pin the Nth match of the text before it.
+.SH PATTERNS
+A pattern is code in the language of the file it searches, with
+placeholders:
+.RS 4
+.TP
+.B $NAME
+one node (NAME is upper\-case letters, digits and _)
+.TP
+.B $$$NAME
+any run of sibling nodes, including none; separators come with it
+.TP
+.B $_
+one node, not bound
+.RE
+.PP
+A name used twice must match the same text.  Statement patterns are
+parsed inside a function body when they do not parse on their own, so
+.I "if ($C) { $$$B }"
+works in Java and C.  Matches never overlap; the outermost wins.
+.PP
+The
+.B rewrite
+template uses the same names; text is substituted as written, and lines
+after the first take the indentation of the match.  An empty template
+deletes each match.  A template that names something the pattern does
+not bind is refused.
+.PP
+.B \-\-where NAME~regex
+keeps matches whose capture matches;
+.B NAME!~regex
+keeps those whose capture does not.  Repeat
+.B \-\-where
+for more conditions.
+.B \-\-symbol
+keeps only matches inside that unit, an address no other structural
+search tool can take.
 .SH NEW SOURCE
 .B \-\-new\-source \-
 reads the text from stdin, so it needs no shell quoting.
@@ -423,6 +519,9 @@ the metadata carries the edited line ranges.
 .SH PATH RESOLUTION
 For
 .BR read ,
+.B rename
+and
+.BR rewrite ,
 .B \-\-file\-path
 accepts:
 .RS 4
@@ -441,7 +540,7 @@ or
 .RE
 .PP
 Relative patterns are anchored at the current working directory.
-Every write takes one file.  A symlink is followed and its target is
+Every other write takes one file.  A symlink is followed and its target is
 edited in place.
 .SH WRITES
 Each edit locks the file, reads it, and replaces it through a temporary
@@ -520,6 +619,24 @@ runuz rename --file-path lib.rs --symbol Legacy --new-name Modern
 
 # Rename a local inside one function
 runuz rename --file-path lib.rs --symbol parse.buf --new-name bytes
+
+# Rename a struct everywhere it is reached, across a Zig tree
+runuz rename --file-path src --symbol PortMapping --new-name PortMap
+
+# Preview, then rewrite every debug print in a tree
+runuz read --file-path src --match 'std.debug.print($$$A)'
+runuz rewrite --file-path src --match 'std.debug.print($$$A)' \\
+        --new-source 'std.log.info($$$A)'
+
+# Wrap returned errors, only in one function
+runuz rewrite --file-path main.go --symbol Server.Start \\
+        --match 'if $E != nil { return $E }' \\
+        --new-source 'if $E != nil { return fmt.Errorf("start: %w", $E) }'
+
+# Only calls whose first argument is a string literal
+runuz read --file-path '/repo/**/*.ts' --match 'log($M, $$$R)' \\
+        --where 'M~^"'
+
 
 # Search content, annotated with the enclosing function
 runuz read --file-path '/repo/**/*.rs' --pattern 'TODO'

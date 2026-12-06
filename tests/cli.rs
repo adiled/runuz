@@ -837,3 +837,50 @@ fn man_page_cargo_example_works() {
         "[package]\nname = \"x\"\nversion = \"0.4.0\"\n\n[dependencies]\nserde = \"1\"\n"
     );
 }
+
+#[test]
+fn read_match_lists_hits_with_captures() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.ts"), "function f() {\n  console.log(a, b);\n  console.warn(c);\n}\n").unwrap();
+    let (ok, stdout, stderr) = runuz(&["read", "--file-path", dir.path().to_str().unwrap(), "--match", "console.log($$$A)"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("[1 match(es) across 1 file(s)]"), "{stdout}");
+    assert!(stdout.contains("a.ts:2:3 [fn f]\tconsole.log(a, b)  {A=a, b}"), "{stdout}");
+}
+
+#[test]
+fn rewrite_changes_every_file_or_none() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.py"), "print(1)\nlog(2)\n").unwrap();
+    std::fs::write(dir.path().join("b.py"), "def f():\n    print(x, y)\n").unwrap();
+    let (ok, stdout, stderr) = runuz(&["rewrite", "--file-path", dir.path().to_str().unwrap(), "--match", "print($$$A)", "--new-source", "logger.info($$$A)"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.starts_with("Rewrote 2 match(es) across 2 file(s)"), "{stdout}");
+    assert_eq!(std::fs::read_to_string(dir.path().join("a.py")).unwrap(), "logger.info(1)\nlog(2)\n");
+    assert_eq!(std::fs::read_to_string(dir.path().join("b.py")).unwrap(), "def f():\n    logger.info(x, y)\n");
+    let (ok, _, stderr) = runuz(&["rewrite", "--file-path", dir.path().to_str().unwrap(), "--match", "logger.info($A)", "--new-source", "logger.info($A"]);
+    assert!(!ok && stderr.contains("rejected"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(dir.path().join("a.py")).unwrap(), "logger.info(1)\nlog(2)\n");
+}
+
+#[test]
+fn rewrite_respects_symbol_scope_and_where() {
+    let f = tmp_file("fn a() { f(1); f(2); }\nfn b() { f(3); }\n", "rs");
+    let p = f.path().to_str().unwrap();
+    let (ok, _, stderr) = runuz(&["rewrite", "--file-path", p, "--symbol", "a", "--match", "f($N)", "--new-source", "g($N)", "--where", "N~^2$"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(std::fs::read_to_string(f.path()).unwrap(), "fn a() { f(1); g(2); }\nfn b() { f(3); }\n");
+}
+
+#[test]
+fn rename_across_a_zig_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src/contract")).unwrap();
+    std::fs::write(dir.path().join("build.zig"), "pub fn build(b: *std.Build) void {\n    _ = b.addModule(\"contract\", .{ .root_source_file = b.path(\"src/contract/root.zig\") });\n}\n").unwrap();
+    std::fs::write(dir.path().join("src/contract/root.zig"), "pub const PortMapping = struct { host: u16 };\n").unwrap();
+    std::fs::write(dir.path().join("src/net.zig"), "const contract = @import(\"contract\");\npub fn ports(p: []const contract.PortMapping) void { _ = p; }\n").unwrap();
+    let (ok, stdout, stderr) = runuz(&["rename", "--file-path", dir.path().join("src").to_str().unwrap(), "--symbol", "PortMapping", "--new-name", "PortMap"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.starts_with("Renamed 'PortMapping' to 'PortMap' (2 occurrence(s) across 2 files)"), "{stdout}");
+    assert_eq!(std::fs::read_to_string(dir.path().join("src/net.zig")).unwrap(), "const contract = @import(\"contract\");\npub fn ports(p: []const contract.PortMap) void { _ = p; }\n");
+}

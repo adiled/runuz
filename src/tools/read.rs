@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use crate::ast;
 use crate::layout::{numbered, LineIndex};
-use crate::tools::slots;
+use crate::tools::{pattern, slots};
 use crate::tools::text as text_scope;
 
 const MAX_DEPTH: usize = 8;
@@ -35,6 +35,10 @@ struct Args {
     query: Option<String>,
     #[serde(default)]
     pattern: Option<String>,
+    #[serde(default, rename = "match")]
+    matcher: Option<String>,
+    #[serde(default, rename = "where")]
+    wheres: Option<String>,
 }
 
 pub async fn run(args: Value) -> ToolResult {
@@ -45,6 +49,14 @@ pub async fn run(args: Value) -> ToolResult {
 
     if args.file_path.is_empty() {
         return ToolResult::error("file_path is required");
+    }
+
+    if let Some(raw) = args.matcher.as_deref() {
+        let targets = resolve_targets(&args.file_path);
+        if targets.is_empty() {
+            return ToolResult::error(missing_path(&args.file_path));
+        }
+        return read_by_match(&targets, raw, args.symbol.as_deref(), args.wheres.as_slice());
     }
 
     if let Some(symbol) = args.symbol.as_deref() {
@@ -565,6 +577,91 @@ fn read_by_symbol(targets: &[PathBuf], symbol: &str) -> ToolResult {
         output: out,
         title: Some(format!("symbol:{symbol}")),
         metadata: Some(json!({ "path": format!("symbol:{symbol}") })),
+        is_error: false,
+    }
+}
+
+const MATCH_LIMIT: usize = 400;
+
+fn read_by_match(targets: &[PathBuf], raw: &str, scope: Option<&str>, wheres: &[String]) -> ToolResult {
+    let wheres = match pattern::parse_wheres(wheres) {
+        Ok(w) => w,
+        Err(e) => return ToolResult::error(e),
+    };
+    let mut compiled: Vec<(ast::LangSpec, Result<pattern::Pattern, String>)> = Vec::new();
+    let mut out = String::new();
+    let mut hits = 0usize;
+    let mut files_hit = 0usize;
+    let mut searched = 0usize;
+    for path in targets {
+        let Some(lang) = ast::detect_language(path) else { continue };
+        let Ok(content) = fs::read_to_string(path) else { continue };
+        if !compiled.iter().any(|(l, _)| *l == lang) {
+            compiled.push((lang, pattern::compile(raw, lang)));
+        }
+        let Some((_, Ok(pat))) = compiled.iter().find(|(l, _)| *l == lang) else { continue };
+        searched += 1;
+        let span = match scope {
+            Some(addr) => match ast::resolve_path(&content, lang, addr) {
+                Ok(sym) => Some((sym.start_byte, sym.end_byte)),
+                Err(e) if targets.len() == 1 => return ToolResult::error(e),
+                Err(_) => continue,
+            },
+            None => None,
+        };
+        let Some(tree) = ast::parse(&content, lang) else { continue };
+        let found = pattern::find(pat, &content, &tree, span, &wheres);
+        if found.is_empty() {
+            continue;
+        }
+        files_hit += 1;
+        let idx = LineIndex::new(&content);
+        let symbols = ast::file_symbols(&content, lang);
+        for h in found {
+            hits += 1;
+            if hits > MATCH_LIMIT {
+                continue;
+            }
+            let text = &content[h.start..h.end];
+            let first = text.lines().next().unwrap_or("").trim();
+            let more = if text.contains('\n') { " …" } else { "" };
+            let within = ast::enclosing_symbol(&symbols, h.start)
+                .map(|s| format!(" [{} {}]", s.kind.tag(), s.name))
+                .unwrap_or_default();
+            let caps = if h.binds.is_empty() {
+                String::new()
+            } else {
+                let shown: Vec<String> = h.binds.iter().map(|(k, v)| {
+                    let v = v.replace('\n', " ");
+                    let v: String = if v.chars().count() > 60 { v.chars().take(57).chain("...".chars()).collect() } else { v };
+                    format!("{k}={v}")
+                }).collect();
+                format!("  {{{}}}", shown.join(", "))
+            };
+            out.push_str(&format!(
+                "{}:{}:{}{within}\t{first}{more}{caps}\n",
+                path.display(), idx.row(h.start), idx.col(h.start)
+            ));
+        }
+    }
+    if compiled.iter().all(|(_, c)| c.is_err()) {
+        return match compiled.into_iter().next() {
+            Some((_, Err(e))) => ToolResult::error(e),
+            _ => ToolResult::error(format!("no code files among {} target(s) to match in", targets.len())),
+        };
+    }
+    if hits > MATCH_LIMIT {
+        out.push_str(&format!("… {} more - narrow with --symbol, --where or a smaller --file-path\n", hits - MATCH_LIMIT));
+    }
+    let header = if hits == 0 {
+        format!("[no matches for the pattern across {searched} file(s)]")
+    } else {
+        format!("[{hits} match(es) across {files_hit} file(s)]\n\n{out}")
+    };
+    ToolResult {
+        output: header,
+        title: Some(format!("match:{raw}")),
+        metadata: Some(json!({ "hits": hits, "files": files_hit })),
         is_error: false,
     }
 }

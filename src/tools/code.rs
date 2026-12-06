@@ -9,7 +9,7 @@ use crate::layout::{alone_before, excerpt, indent_at, line_end, line_is_blank, l
 use crate::tools::edit::{apply, delete_span, line_tail_is_trivia, triples, Change, Op};
 use crate::tools::slots::{self, Format};
 use crate::tools::text::{self, Address};
-use crate::tools::{read, rename};
+use crate::tools::{pattern, read, rename};
 use crate::ToolResult;
 
 #[derive(Deserialize)]
@@ -25,6 +25,10 @@ struct Args {
     new_source: Option<String>,
     #[serde(default)]
     new_name: Option<String>,
+    #[serde(default, rename = "match")]
+    matcher: Option<String>,
+    #[serde(default, rename = "where")]
+    wheres: Option<String>,
 }
 
 fn default_op() -> String {
@@ -46,6 +50,9 @@ pub async fn run(args: Value) -> ToolResult {
     let path = PathBuf::from(&args.file_path);
     if args.operation == "create" {
         return create(&path, args.new_source.as_deref());
+    }
+    if args.operation == "rewrite" {
+        return rewrite(&args);
     }
     let op = match Op::parse(&args.operation) {
         Ok(op) => op,
@@ -163,6 +170,53 @@ fn rename_many(args: &Args) -> ToolResult {
             write_files(&planned)?;
             Ok(report_files(format!("Renamed {label}"), &planned))
         });
+    result.unwrap_or_else(ToolResult::error)
+}
+
+fn rewrite(args: &Args) -> ToolResult {
+    let Some(raw) = args.matcher.as_deref() else {
+        return ToolResult::error("rewrite needs --match (the pattern)");
+    };
+    let Some(template) = args.new_source.as_deref() else {
+        return ToolResult::error("rewrite needs --new-source (the template; '' deletes each match)");
+    };
+    let result = code_files(&args.file_path).and_then(|files| {
+        let wheres = pattern::parse_wheres(args.wheres.as_slice())?;
+        let mut compiled: Vec<(LangSpec, Result<pattern::Pattern, String>)> = Vec::new();
+        let mut planned = Vec::new();
+        let mut matches = 0;
+        for (i, (path, src, lang)) in files.iter().enumerate() {
+            if !compiled.iter().any(|(l, _)| l == lang) {
+                compiled.push((*lang, pattern::compile(raw, *lang)));
+            }
+            let Some((_, Ok(pat))) = compiled.iter().find(|(l, _)| l == lang) else { continue };
+            pattern::check_template(template, pat)?;
+            let scope = match args.symbol.as_deref() {
+                Some(addr) => match ast::resolve_path(src, *lang, addr) {
+                    Ok(sym) => Some((sym.start_byte, sym.end_byte)),
+                    Err(e) if files.len() == 1 => return Err(format!("{}: {e}", path.display())),
+                    Err(_) => continue,
+                },
+                None => None,
+            };
+            let Some(tree) = ast::parse(src, *lang) else { continue };
+            let hits = pattern::find(pat, src, &tree, scope, &wheres);
+            matches += hits.len();
+            if !hits.is_empty() {
+                planned.push((i, pattern::changes(template, &hits, src)));
+            }
+        }
+        if compiled.iter().all(|(_, c)| c.is_err()) {
+            let (_, err) = compiled.into_iter().next().ok_or("no code files")?;
+            return Err(err.err().unwrap_or_default());
+        }
+        if planned.is_empty() {
+            return Err(format!("the pattern matched nothing in {} file(s); nothing written", files.len()));
+        }
+        let done = plan_files(&files, planned)?;
+        write_files(&done)?;
+        Ok(report_files(format!("Rewrote {matches} match(es) across {} file(s)", done.len()), &done))
+    });
     result.unwrap_or_else(ToolResult::error)
 }
 
